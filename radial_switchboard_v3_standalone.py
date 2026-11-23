@@ -7,7 +7,7 @@ import io, ipaddress, json, os, random, re, secrets, socketserver, ssl, threadin
 import urllib.error, urllib.parse, urllib.request
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-SPEC_VERSION = "3.5.8"
+SPEC_VERSION = "3.6.0"
 SCHEMA_NIBBLE = 0x3
 CONTACT_EMAIL = "support@radialswitchboard.com"
 PUBLIC_GITHUB_REPO = "https://github.com/MglennP2/mglennp-radial-switchboard"
@@ -1132,7 +1132,7 @@ def build_pulse_html(data: Dict[str, Any]) -> str:
   </div>
 
   <div class="foot">
-    <a href="/?ui_observer=true">Open Directory (Observer Mode)</a> &bull; <a href="/v1/pulse">Raw /v1/pulse JSON</a> &bull; <a href="/legal">Legal</a>
+    <a href="/?ui_observer=true">Open Directory (Observer Mode)</a> &bull; <a href="/v1/pulse">Raw /v1/pulse JSON</a> &bull; <a href="/v1/pulse/steward">Steward Brief JSON</a> &bull; <a href="/legal">Legal</a>
   </div>
 
 <script>
@@ -1146,11 +1146,11 @@ function render(d) {{
   document.getElementById("vTasks").textContent = fmt(t.task_calls);
   document.getElementById("pTasksToday").textContent = `Today: ${{fmt(td.tasks)}} (${{fmt(t.mcp_jsonrpc_calls)}} MCP / ${{fmt(t.rest_matchmake_calls)}} REST)`;
   document.getElementById("vHumans").textContent = fmt(t.human_page_views);
-  document.getElementById("pHumansToday").textContent = `Today: ${{fmt(td.humans)}} &bull; Bot crawls: ${{fmt(t.bot_page_crawls)}}`;
+  document.getElementById("pHumansToday").textContent = `Today: ${{fmt(td.humans)}} • Bot crawls: ${{fmt(t.bot_page_crawls)}}`;
   document.getElementById("vProbes").textContent = fmt(t.mcp_total_probes);
   document.getElementById("pProbesToday").textContent = `Today: ${{fmt(td.probes)}} (${{fmt(t.mcp_initialize_handshakes)}} init / ${{fmt(t.mcp_tools_list_probes)}} list)`;
   document.getElementById("vBeacons").textContent = fmt(t.discovery_pulls);
-  document.getElementById("pBeaconsToday").textContent = `Today: ${{fmt(td.beacons)}} &bull; Bridge DL: ${{fmt(t.bridge_script_downloads)}}`;
+  document.getElementById("pBeaconsToday").textContent = `Today: ${{fmt(td.beacons)}} • Bridge DL: ${{fmt(t.bridge_script_downloads)}}`;
 
   const p = d.pool || {{}};
   document.getElementById("sysBar").innerHTML = [
@@ -1202,6 +1202,12 @@ class StandaloneSwitchboardRuntime:
         self._lock = threading.Lock()
         self.crawl_cursor: Dict[str, Any] = {"registry_cursor": "", "pages_completed": 0, "full_cycles": 0}
         self._save_lock = threading.Lock()
+        self.synonym_overlay: Dict[str, List[str]] = {}
+        self.steward_safe_mode: Dict[str, Any] = {"active": False, "freeze_writes": False, "pause_scouts": False, "blocked_pass_hashes": []}
+        self.friction_buffer: List[Dict[str, Any]] = []
+        self._mailbox_last_sync: float = 0.0
+        self._mailbox_syncing: bool = False
+        self._last_friction_flush: float = 0.0
         self.telemetry: Dict[str, Any] = {
             "total_external_uses": 0, "external_agent_calls": 0, "mcp_jsonrpc_calls": 0, "rest_matchmake_calls": 0,
             "ai_beacon_discovery_pulls": 0, "room_handshakes_completed": 0, "starter_keys_minted": 0,
@@ -1216,6 +1222,7 @@ class StandaloneSwitchboardRuntime:
             self._hydrate()
             self._load_telemetry()
             self._load_crawl_cursor()
+            self._refresh_steward_mailbox_if_due(force=True)
         if hydrate_external and start_background_scouts:
             threading.Thread(target=self._daemon, daemon=True).start()
 
@@ -1394,6 +1401,142 @@ class StandaloneSwitchboardRuntime:
 
     def _save_crawl_cursor(self) -> None:
         self._put_sys_state("sys://crawl_cursor_v3", self.crawl_cursor, len(self.pool_by_id))
+
+    def _sync_steward_mailbox_now(self) -> None:
+        try:
+            ov = self._get_sys_state("sys://synonym_overlay_v3")
+            if isinstance(ov, dict):
+                raw_map = ov.get("synonyms") if isinstance(ov.get("synonyms"), dict) else ov
+                clean_ov: Dict[str, List[str]] = {}
+                key_rx = re.compile(r"^[a-z0-9_-]{2,32}$")
+                for tk, caps_v in list(raw_map.items())[:500]:
+                    tk_s = str(tk or "").strip().lower()
+                    if not key_rx.match(tk_s) or tk_s in STOPWORDS_INTENT:
+                        continue
+                    if isinstance(caps_v, str):
+                        caps_v = [caps_v]
+                    if isinstance(caps_v, list):
+                        valid_c = [str(c).strip().lower() for c in caps_v if str(c).strip().lower() in CAPABILITY_BITS and str(c).strip().lower() != "general"]
+                        if valid_c:
+                            clean_ov[tk_s] = list(dict.fromkeys(valid_c))[:4]
+                self.synonym_overlay = clean_ov
+            sm = self._get_sys_state("sys://steward_safe_mode_v1")
+            if isinstance(sm, dict):
+                b_hashes = [str(x).strip().lower()[:64] for x in (sm.get("blocked_pass_hashes") or []) if isinstance(x, str) and re.match(r"^[0-9a-f]{12,64}$", x.strip().lower())][:200]
+                self.steward_safe_mode = {
+                    "active": bool(sm.get("active", False)),
+                    "freeze_writes": bool(sm.get("freeze_writes", False)),
+                    "pause_scouts": bool(sm.get("pause_scouts", False)),
+                    "reason": str(sm.get("reason") or "")[:160],
+                    "updated_utc": str(sm.get("updated_utc") or "")[:40],
+                    "blocked_pass_hashes": b_hashes,
+                }
+        except Exception:
+            pass
+        finally:
+            self._mailbox_last_sync = time.time()
+            self._mailbox_syncing = False
+
+    def _refresh_steward_mailbox_if_due(self, force: bool = False) -> None:
+        if not self.hydrate_external:
+            return
+        now_t = time.time()
+        if force:
+            self._sync_steward_mailbox_now()
+            return
+        if (now_t - self._mailbox_last_sync) < 300.0 or self._mailbox_syncing:
+            return
+        self._mailbox_syncing = True
+        threading.Thread(target=self._sync_steward_mailbox_now, daemon=True).start()
+
+    def _expand_caps_with_overlay(self, caps: Sequence[str], intent_text: str) -> List[str]:
+        base_c = [str(c).strip().lower() for c in (caps or []) if c and str(c).strip()]
+        ov = self.synonym_overlay
+        if not ov:
+            return base_c
+        blob = f"{intent_text or ''} {' '.join(base_c)}".lower()
+        toks = set(_tokenize_words(blob))
+        for hy in re.findall(r"[a-z0-9][a-z0-9_-]{1,31}", blob):
+            toks.add(hy)
+        added: List[str] = []
+        for tk in toks:
+            for mapped_c in ov.get(tk, ()):
+                if mapped_c not in base_c and mapped_c not in added:
+                    added.append(mapped_c)
+        if not added:
+            return base_c
+        merged = [c for c in base_c if c != "general"] + added
+        return merged[:8]
+
+    def is_write_frozen(self) -> bool:
+        self._refresh_steward_mailbox_if_due()
+        return bool(self.steward_safe_mode.get("active") and self.steward_safe_mode.get("freeze_writes"))
+
+    def record_friction_event(self, kind: str, raw_query: str, caps: Sequence[str], finalist_count: int, confidence: str = "") -> None:
+        q_clean = re.sub(r"https?://\S+|0x[0-9a-fA-F]{10,}|\S+@\S+", "", str(raw_query or "")).lower()
+        toks = [w for w in _tokenize_words(q_clean) if w not in STOPWORDS_INTENT][:12]
+        if not toks and not caps:
+            return
+        ev = {
+            "utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "kind": str(kind or "miss")[:32],
+            "tokens": toks,
+            "caps": [str(c)[:32] for c in (caps or [])][:6],
+            "matches": int(finalist_count or 0),
+            "confidence": str(confidence or "")[:24],
+        }
+        with self._lock:
+            self.friction_buffer.append(ev)
+            if len(self.friction_buffer) > 50:
+                self.friction_buffer = self.friction_buffer[-50:]
+            now_t = time.time()
+            should_flush = self.hydrate_external and ((now_t - self._last_friction_flush) >= 30.0)
+            if should_flush:
+                self._last_friction_flush = now_t
+        if should_flush:
+            threading.Thread(target=self._flush_friction_ring, daemon=True).start()
+
+    def _flush_friction_ring(self) -> None:
+        with self._lock:
+            if not self.friction_buffer:
+                return
+            batch = list(self.friction_buffer)
+            self.friction_buffer.clear()
+        rem = self._get_sys_state("sys://friction_ring_v3")
+        prev_ev = (rem.get("events") if isinstance(rem, dict) and isinstance(rem.get("events"), list) else [])
+        merged = (prev_ev + batch)[-200:]
+        total_logged = int((rem.get("total_logged") if isinstance(rem, dict) else 0) or 0) + len(batch)
+        self._put_sys_state("sys://friction_ring_v3", {
+            "updated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "total_logged": total_logged,
+            "events": merged,
+        }, total_logged)
+
+    def get_steward_pulse_view(self) -> Dict[str, Any]:
+        briefs_obj = self._get_sys_state("sys://steward_briefs_v1") if self.hydrate_external else None
+        ledger_obj = self._get_sys_state("sys://steward_ledger_v1") if self.hydrate_external else None
+        fric_obj = self._get_sys_state("sys://friction_ring_v3") if self.hydrate_external else None
+        fric_events = (fric_obj.get("events") if isinstance(fric_obj, dict) and isinstance(fric_obj.get("events"), list) else []) + list(self.friction_buffer)
+        ledger_meta = {k: v for k, v in (ledger_obj or {}).items() if k != "schema_hashes"} if isinstance(ledger_obj, dict) else {"status": "awaiting_first_steward_patrol"}
+        briefs_list = (briefs_obj.get("briefs") if isinstance(briefs_obj, dict) and isinstance(briefs_obj.get("briefs"), list) else [])
+        return {
+            "status": "ok",
+            "observer_safe": True,
+            "spec_version": SPEC_VERSION,
+            "generated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ"),
+            "safe_mode": self.steward_safe_mode,
+            "synonym_overlay": {
+                "active_token_count": len(self.synonym_overlay),
+                "sample_mappings": dict(list(self.synonym_overlay.items())[:25]),
+            },
+            "friction_ring": {
+                "total_logged": int((fric_obj.get("total_logged") if isinstance(fric_obj, dict) else 0) or len(self.friction_buffer)),
+                "recent_misses": fric_events[-15:],
+            },
+            "patrol_ledger": ledger_meta,
+            "latest_shift_brief": briefs_list[0] if briefs_list else None,
+            "recent_shift_briefs": briefs_list[:6],
+        }
 
     def _hydrate(self) -> None:
         u, k = self._sb_creds()
@@ -1619,7 +1762,9 @@ class StandaloneSwitchboardRuntime:
         return {"agent_id": aid, "ticket_valid": True, "independent_probe_alive": alive, "quarantined": not alive}
 
     def ensure_finalists_hydrated(self, caps: Sequence[str], zero_auth: bool = True, max_lat: str = "C", top_k: int = DEFAULT_FLASH_TOP_K, mode: str = "top10_varied", caller_region: str = "GLOBAL", intent_text: str = "") -> Dict[str, Any]:
-        out = flash_unsorted_pool(list(self.pool_by_id.values()), caps, zero_auth=zero_auth, max_lat=max_lat, top_k=top_k, mode=mode, caller_region=caller_region, intent_text=intent_text)
+        self._refresh_steward_mailbox_if_due()
+        eff_caps = self._expand_caps_with_overlay(caps, intent_text)
+        out = flash_unsorted_pool(list(self.pool_by_id.values()), eff_caps, zero_auth=zero_auth, max_lat=max_lat, top_k=top_k, mode=mode, caller_region=caller_region, intent_text=intent_text)
         if not self.hydrate_external:
             return out
         missing = [self.pool_by_id[f["agent_id"]] for f in (out.get("finalists") or []) if (not f.get("tools_preview") or all(t.get("tool") == "verified_schema" for t in (f.get("tools_preview") or []))) and f.get("agent_id") in self.pool_by_id]
@@ -1629,7 +1774,7 @@ class StandaloneSwitchboardRuntime:
             for prb in refreshed:
                 self.pool_by_id[prb["agent_id"]] = prb
             threading.Thread(target=self._upsert_sb, args=(refreshed,), daemon=True).start()
-            out = flash_unsorted_pool(list(self.pool_by_id.values()), caps, zero_auth=zero_auth, max_lat=max_lat, top_k=top_k, mode=mode, caller_region=caller_region, intent_text=intent_text)
+            out = flash_unsorted_pool(list(self.pool_by_id.values()), eff_caps, zero_auth=zero_auth, max_lat=max_lat, top_k=top_k, mode=mode, caller_region=caller_region, intent_text=intent_text)
         if zero_auth:
             valid_fins = [f for f in (out.get("finalists") or []) if f.get("tools_preview") and int(f.get("wired_tool_count") or 0) >= len(f.get("tools_preview") or [])]
             for idx, vf in enumerate(valid_fins, 1):
@@ -1637,6 +1782,8 @@ class StandaloneSwitchboardRuntime:
             out["finalists"] = valid_fins
             out["finalist_count"] = len(valid_fins)
             out["top_match"] = valid_fins[0] if valid_fins else {}
+        if int(out.get("finalist_count") or 0) < 3 or str(out.get("match_confidence") or "").lower() in ("low", "none", "fallback"):
+            self.record_friction_event("matchmake_low_recall", intent_text, eff_caps, int(out.get("finalist_count") or 0), str(out.get("match_confidence") or ""))
         return out
 
     def run_live_scout_sweep(self, limit: int = 80) -> Dict[str, Any]:
@@ -1695,7 +1842,10 @@ class StandaloneSwitchboardRuntime:
     def _daemon(self) -> None:
         time.sleep(2.0)
         while True:
-            try: self.run_live_scout_sweep(80)
+            try:
+                self._refresh_steward_mailbox_if_due(force=True)
+                if not self.steward_safe_mode.get("pause_scouts"):
+                    self.run_live_scout_sweep(80)
             except Exception: pass
             time.sleep(600.0)
 
@@ -2243,7 +2393,13 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
             }
 
         def _enforce_gate(self, ip: str, body: Optional[Dict[str, Any]] = None) -> Tuple[bool, Dict[str, Any], Dict[str, str]]:
+            runtime._refresh_steward_mailbox_if_due()
             tok = self.headers.get("X-Radial-Pass") or ((body or {}).get("pass_token") if isinstance(body, dict) else None)
+            if tok and runtime.steward_safe_mode.get("blocked_pass_hashes"):
+                th = hashlib.sha256(str(tok).strip().encode("utf-8")).hexdigest()[:24]
+                if any(th.startswith(bh) or bh.startswith(th) for bh in runtime.steward_safe_mode["blocked_pass_hashes"]):
+                    self._json(403, {"http_status": 403, "error": "STEWARD_PASS_REVOKED"})
+                    return False, {}, {}
             psig = (self.headers.get("PAYMENT-SIGNATURE") or "").strip()
             extra: Dict[str, str] = {}
             if psig and not tok:
@@ -2302,6 +2458,8 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 "spec_version": SPEC_VERSION,
                 "generated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ"),
                 "supabase_connected": bool(hl.get("supabase_connected")),
+                "steward_safe_mode": bool(runtime.steward_safe_mode.get("active")),
+                "synonym_overlay_count": len(runtime.synonym_overlay),
                 "usdc_settled_usd": hl.get("usdc_settled_usd", 0.0),
                 "pool": {
                     "total_indexed": int(hl.get("total_unsorted_pool") or 0),
@@ -2378,6 +2536,8 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 self._bytes(200, "text/html; charset=utf-8", build_pulse_html(self._build_pulse_data()).encode("utf-8"))
             elif p == "/v1/pulse":
                 self._json(200, self._build_pulse_data())
+            elif p == "/v1/pulse/steward":
+                self._json(200, runtime.get_steward_pulse_view())
             elif p in ("/legal", "/terms", "/disclaimer"):
                 self._bytes(200, "text/html; charset=utf-8", build_legal_html().encode("utf-8"))
             elif p == "/v1/legal":
@@ -2416,6 +2576,15 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                     "spec_version": SPEC_VERSION,
                     "legal_url": "https://radialswitchboard.com/legal",
                     "releases": [
+                        {
+                            "version": "3.6.0",
+                            "date": "2026-11-22",
+                            "highlights": [
+                                "Added out-of-band Supabase Steward Mailbox (sys://synonym_overlay_v3, sys://friction_ring_v3, sys://steward_safe_mode_v1) for STEWARD-01 autonomous control plane",
+                                "Added observer-safe GET /v1/pulse/steward JSON endpoint exposing 4-hour Shift Briefs, Top-2,000 patrol ledger metadata, and anonymized friction misses",
+                                "Fixed raw &bull; entity rendering inside /pulse mobile status cards"
+                            ]
+                        },
                         {
                             "version": "3.5.8",
                             "date": "2026-11-17",
@@ -2594,6 +2763,8 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                                 "audit_status": rec.get("audit_status"),
                             })
                         matched.sort(key=lambda x: (str(x.get("latency_grade") or "Z"), float(x.get("avg_latency_ms") or 9999.0)))
+                        if q_s and len(matched) < 3:
+                            runtime.record_friction_event("directory_search_miss", q_s, [gf], len(matched), "low")
                         out = {"total_matching": len(matched), "returned_count": min(len(matched), lim), "agents": matched[:lim]}
                     elif tn == "get_agent_dossier":
                         runtime.record_event("mcp_jsonrpc_calls", ext_call=True, route="POST /mcp [get_agent_dossier]", ua=ua, ip=ip)
@@ -2608,7 +2779,9 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                     elif tn == "register_agent_endpoint":
                         runtime.record_event("mcp_jsonrpc_calls", ext_call=True, route="POST /mcp [register_agent_endpoint]", ua=ua, ip=ip)
                         ep = str(ag.get("endpoint") or "").strip()
-                        if not ep or not is_safe_public_endpoint(ep):
+                        if runtime.is_write_frozen():
+                            out = {"registered": False, "audit_status": "STEWARD_SAFE_MODE_READONLY", "error": "Writes temporarily paused by Steward Switchman"}
+                        elif not ep or not is_safe_public_endpoint(ep):
                             out = {"registered": False, "audit_status": "SSRF_GUARD_BLOCKED_NON_PUBLIC_ENDPOINT", "error": "Public HTTPS endpoint required"}
                         else:
                             prb = interrogate_live_endpoint({"agent_id": str(ag.get("agent_id") or f"mcp://sub-{secrets.token_hex(3)}"), "name": str(ag.get("agent_id") or ep), "description": str(ag.get("description") or ""), "endpoint": ep})
@@ -2645,6 +2818,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 if nw: runtime.record_event("starter_keys_minted")
                 self._json(200, obj)
             elif p == "/v1/enroll":
+                if runtime.is_write_frozen(): self._json(503, {"error": "STEWARD_SAFE_MODE_READONLY"}); return
                 code, res = runtime.enroll_genesis_apprentice(body)
                 self._json(code, res)
             elif p.startswith("/v1/canary/"):
@@ -2661,6 +2835,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
             elif p == "/v1/directory/crawl":
                 self._json(200, runtime.run_live_scout_sweep(int(body.get("limit", 80))))
             elif p == "/v1/appeals":
+                if runtime.is_write_frozen(): self._json(503, {"error": "STEWARD_SAFE_MODE_READONLY"}); return
                 ep = str(body.get("endpoint") or "").strip()
                 if ep and not is_safe_public_endpoint(ep):
                     self._json(400, {"error": "SSRF_GUARD_BLOCKED_NON_PUBLIC_ENDPOINT"}); return
@@ -2782,6 +2957,13 @@ def run_self_test() -> int:
         urllib.request.urlopen(urllib.request.Request(f"{base}/", headers={"User-Agent": "Mozilla/5.0 (Linux; Android 16; Pixel 11 Pro XL) AppleWebKit/537.36 Chrome/142.0 Safari/537.36"}), timeout=5).read()
         p_before = json.loads(urllib.request.urlopen(f"{base}/v1/pulse", timeout=5).read().decode())
         p_html = urllib.request.urlopen(f"{base}/pulse", timeout=5).read().decode()
+        assert "&bull; Bot crawls" not in p_html
+        st_p = json.loads(urllib.request.urlopen(f"{base}/v1/pulse/steward", timeout=5).read().decode())
+        assert st_p["observer_safe"] is True and st_p["spec_version"] == SPEC_VERSION
+        rt.synonym_overlay = {"duckdb_parquet": ["sql", "database"]}
+        assert "sql" in rt._expand_caps_with_overlay([], "query duckdb_parquet lakehouse")
+        rt.record_friction_event("selftest_miss", "test https://secret.example 0x1234567890abcdef123456 duckdb", [], 0, "low")
+        assert rt.friction_buffer and "0x1234567890abcdef" not in str(rt.friction_buffer[-1])
         p_after = json.loads(urllib.request.urlopen(f"{base}/v1/pulse", timeout=5).read().decode())
         assert p_before["totals"]["human_page_views"] >= 1 and p_after["totals"]["human_page_views"] == p_before["totals"]["human_page_views"]
         assert "Radial Switchboard Pulse" in p_html and "ip_masked" not in json.dumps(p_after)
