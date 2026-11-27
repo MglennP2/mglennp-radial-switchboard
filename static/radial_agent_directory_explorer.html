@@ -3,8 +3,14 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>MglennP Radial Switchboard &mdash; Spec Rev 3.5.7 | 64-Bit MCP Matchmaker &amp; Agent Hook</title>
-<meta name="description" content="MglennP Radial Switchboard (Spec Rev 3.5.7): 100% Real-Only 64-bit MGLE-NNP MCP agent matchmaker, copy-paste agent hook, 3-agent crew assembler, and Base USDC x402 / Canary Scout gate." />
+<title>Radial Switchboard &mdash; Live 128-Bit MCP Server Directory &amp; Zero-Hop Tool Matchmaker (Spec Rev 3.7.0)</title>
+<meta name="description" content="MglennP Radial Switchboard (Spec Rev 3.7.0): Live 128-bit MGLE-NNP + SPEC-64 MCP server directory &amp; zero-hop tool matchmaker (__LIVE_CALLABLE_AB__ verified zero-auth endpoints, multi-stage scout quorum, and Base USDC x402 V2)." />
+<link rel="canonical" href="https://radialswitchboard.com/" />
+<meta property="og:type" content="website" />
+<meta property="og:title" content="Radial Switchboard — Live 128-Bit MCP Server Directory &amp; Zero-Hop Tool Matchmaker" />
+<meta property="og:description" content="Non-custodial zero-hop matchmaker for verified Model Context Protocol (MCP) tools using 128-bit MGLE-NNP + SPEC-64 bitwise sorting, 3+1 canary scout barter, and Base USDC x402 V2." />
+<meta property="og:url" content="https://radialswitchboard.com/" />
+<meta name="twitter:card" content="summary" />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
@@ -428,6 +434,46 @@ td.mono { font-family:var(--fm); font-size:0.74rem; }
 </footer>
 </div>
 <div id="toastBanner" role="status" aria-live="polite">Copied</div>
+
+<section class="app-shell" id="v37GovernanceDrawer" style="padding-top:12px;padding-bottom:44px;">
+  <div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-bottom:20px;">
+    <a class="btn btn-secondary" href="/pulse">Live Pulse Telemetry</a>
+    <a class="btn btn-secondary" href="/receipts">Receipts &amp; Tax Portal</a>
+    <a class="btn btn-secondary" href="/terms">Terms &amp; Telemetry License</a>
+    <a class="btn btn-secondary" href="/llms.txt">Agent /llms.txt</a>
+    <a class="btn btn-secondary" href="/openapi.json">OpenAPI 3.1</a>
+    <a class="btn btn-secondary" href="https://github.com/MglennP2/mglennp-radial-switchboard" target="_blank" rel="noopener">Open-Core GitHub (MIT)</a>
+  </div>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;">
+    <div style="background:var(--bgs);border:1px solid var(--bd);border-radius:var(--rl);padding:18px;">
+      <div style="font-family:var(--fd);font-weight:700;font-size:1.02rem;color:var(--em);margin-bottom:6px;">128-Bit Dual Register Decoder (MGLE-NNP + SPEC-64)</div>
+      <p style="font-size:0.84rem;color:var(--ts);margin-bottom:10px;">Word 0 encodes operational grades; Word 1 (<code>SPEC-64</code>) encodes 8 macro-sectors, 40 domain verticals, a 12-bit IDF SimHash, and 4 safety flags in single-cycle register math.</p>
+      <input id="spec64HexInput" value="0x7000000000080004" style="width:100%;padding:8px 10px;border-radius:var(--rs);border:1px solid var(--bdb);background:var(--bgw);color:var(--tp);font-family:var(--fm);font-size:0.82rem;margin-bottom:8px;" placeholder="Enter SPEC-64 hex (e.g. 0x7000000000080004)" />
+      <pre id="spec64DecodeOut" style="background:var(--bgw);border:1px solid var(--bd);border-radius:var(--rs);padding:10px;font-family:var(--fm);font-size:0.76rem;color:var(--tp);white-space:pre-wrap;"></pre>
+    </div>
+    <div style="background:var(--bgs);border:1px solid var(--bd);border-radius:var(--rl);padding:18px;">
+      <div style="font-family:var(--fd);font-weight:700;font-size:1.02rem;color:var(--cy);margin-bottom:6px;">Community Notes &amp; Taxonomy Feedback</div>
+      <p style="font-size:0.82rem;color:var(--ts);margin-bottom:10px;">Zero-IP retention. Notes are reviewed every 4 hours by <code>STEWARD-01</code> before public display.</p>
+      <div style="display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+        <input id="fbHandleIn" maxlength="32" placeholder="Handle (optional)" style="flex:1;min-width:120px;padding:7px 10px;border-radius:var(--rs);border:1px solid var(--bdb);background:var(--bgw);color:var(--tp);font-size:0.82rem;" />
+        <select id="fbCatIn" style="padding:7px 10px;border-radius:var(--rs);border:1px solid var(--bdb);background:var(--bgw);color:var(--tp);font-size:0.82rem;">
+          <option value="general_comment">General Comment</option>
+          <option value="missing_specialty">Missing Specialty Bit</option>
+          <option value="relevance_miss">Matchmaking Relevance Miss</option>
+          <option value="broken_endpoint">Broken Endpoint Report</option>
+          <option value="feature_request">Feature Request</option>
+        </select>
+      </div>
+      <input id="fbHpTrap" name="website_url" tabindex="-1" autocomplete="off" style="position:absolute;left:-9999px;opacity:0;height:0;width:0;" />
+      <textarea id="fbBodyIn" maxlength="500" rows="2" placeholder="Share a field note, missing MCP domain vertical, or endpoint report (max 500 chars)..." style="width:100%;padding:8px 10px;border-radius:var(--rs);border:1px solid var(--bdb);background:var(--bgw);color:var(--tp);font-size:0.83rem;margin-bottom:8px;"></textarea>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <button id="fbSubmitBtn" class="btn btn-primary" type="button">Submit Note</button>
+        <span id="fbStatusMsg" style="font-size:0.78rem;color:var(--ts);font-family:var(--fm);"></span>
+      </div>
+      <div id="fbApprovedList" style="margin-top:12px;border-top:1px solid var(--bd);padding-top:10px;max-height:170px;overflow-y:auto;font-size:0.8rem;color:var(--ts);"></div>
+    </div>
+  </div>
+</section>
 <script>
 (function () {
 "use strict";
@@ -664,7 +710,7 @@ document.getElementById("triggerCrawlBtn").addEventListener("click", async funct
 document.getElementById("x402AmountInput").addEventListener("input", function(){ const a = Math.max(0.01, parseFloat(document.getElementById("x402AmountInput").value || "0.01")); document.getElementById("taxPreviewReadout").textContent = "Split: $" + (a*0.3).toFixed(4) + " Tax (30%) \u2022 $" + (a*0.6).toFixed(4) + " Ops (60%) \u2022 $" + (a*0.1).toFixed(4) + " Treasury (10%)"; });
 document.getElementById("settleX402Btn").addEventListener("click", async function(){ try { const r = await fetch(apiUrl("/v1/x402/settle"), { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ tx_hash:document.getElementById("x402TxHashInput").value.trim(), payer_wallet:document.getElementById("x402PayerInput").value.trim(), amount_usdc:parseFloat(document.getElementById("x402AmountInput").value || "0.01") }) }); document.getElementById("x402OutputBox").textContent = JSON.stringify(await r.json(), null, 2); } catch (e) { document.getElementById("x402OutputBox").textContent = "Connect to radialswitchboard.com for Base Mainnet RPC check."; } });
 document.getElementById("claimWorkBtn").addEventListener("click", async function(){ try { const r = await fetch(apiUrl("/v1/work/claim"), { method:"POST", headers:{"Content-Type":"application/json"}, body:"{}" }); const d = await r.json(); state.activeWorkAssignment = d; document.getElementById("workAssignmentIdInput").value = d.assignment_id || ""; document.getElementById("workOutputBox").textContent = JSON.stringify(d, null, 2); } catch (e) { document.getElementById("workOutputBox").textContent = "Connect to live node to claim assignment."; } });
-document.getElementById("probeAndSubmitWorkBtn").addEventListener("click", async function(){ if (!state.activeWorkAssignment) return; try { const results = []; for (const t of state.activeWorkAssignment.targets) { let h16 = "0000000000000000"; if (String(t.endpoint || "").includes("/v1/canary/")) { const cr = await fetch(t.endpoint.replace(PROD_ORIGIN, API_BASE), { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/list"}) }); const cj = await cr.json(); const tl = (cj.result && cj.result.tools && cj.result.tools[0]) || null; if (tl && window.crypto && window.crypto.subtle) { const canon = JSON.stringify([{ i:Object.keys(tl.inputSchema.properties).sort(), n:tl.name, r:tl.inputSchema.required.slice().sort() }]); const dig = await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(canon)); h16 = Array.from(new Uint8Array(dig)).map(function(b){ return b.toString(16).padStart(2,"0"); }).join("").slice(0,16); } } results.push({ agent_id:t.agent_id, tool_schema_hash_16:h16 }); } const sr = await fetch(apiUrl("/v1/work/submit"), { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ assignment_id:state.activeWorkAssignment.assignment_id, region:"browser-scout", results:results }) }); document.getElementById("workOutputBox").textContent = JSON.stringify(await sr.json(), null, 2); } catch (e) { document.getElementById("workOutputBox").textContent = "Probe submission failed offline."; } });
+document.getElementById("probeAndSubmitWorkBtn").addEventListener("click", async function(){ if (!state.activeWorkAssignment) return; try { const results = []; for (const t of state.activeWorkAssignment.targets) { let h16 = "0000000000000000"; try { const ctrl = new AbortController(); const tm = setTimeout(function(){ ctrl.abort(); }, 5000); const cr = await fetch(String(t.endpoint || "").replace(PROD_ORIGIN, API_BASE), { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/list",params:{}}), signal:ctrl.signal }); clearTimeout(tm); const cj = await cr.json(); const tlist = ((cj.result && cj.result.tools) || []).filter(function(x){ return x && x.name; }).sort(function(a,b){ return String(a.name).localeCompare(String(b.name)); }); if (tlist.length && window.crypto && window.crypto.subtle) { const canon = JSON.stringify(tlist.map(function(tl){ const sc = tl.inputSchema || {}; return { i:Object.keys(sc.properties || {}).sort(), n:tl.name, r:(sc.required || []).slice().sort() }; })); const dig = await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(canon)); h16 = Array.from(new Uint8Array(dig)).map(function(b){ return b.toString(16).padStart(2,"0"); }).join("").slice(0,16); } } catch (_e) {} results.push({ agent_id:t.agent_id, tool_schema_hash_16:h16 }); } const sr = await fetch(apiUrl("/v1/work/submit"), { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ assignment_id:state.activeWorkAssignment.assignment_id, region:"browser-scout", results:results }) }); document.getElementById("workOutputBox").textContent = JSON.stringify(await sr.json(), null, 2); } catch (e) { document.getElementById("workOutputBox").textContent = "Probe submission failed offline."; } });
 document.getElementById("submitAppealBtn").addEventListener("click", async function(){ try { const r = await fetch(apiUrl("/v1/appeals"), { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ agent_id:document.getElementById("appealSlugInput").value.trim(), endpoint:document.getElementById("appealEndpointInput").value.trim(), reason:document.getElementById("appealReasonInput").value.trim() }) }); document.getElementById("appealOutputBox").textContent = JSON.stringify(await r.json(), null, 2); syncTelemetry(); } catch (e) { document.getElementById("appealOutputBox").textContent = "Live interrogation requires radialswitchboard.com connection."; } });
 async function postOutcome(aid, tkt, ok, ms) { try { const r = await fetch(apiUrl("/v1/outcome"), { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ agent_id:aid, execution_ticket:tkt, outcome_success:ok, observed_latency_ms:ms }) }); document.getElementById("outcomeOutputBox").textContent = JSON.stringify(Object.assign({ http_status:r.status }, await r.json()), null, 2); syncTelemetry(); } catch (e) { document.getElementById("outcomeOutputBox").textContent = JSON.stringify({ preview:true, sabotage_blocked:String(tkt).includes("forged") }, null, 2); } }
 document.getElementById("submitOutcomeBtn").addEventListener("click", function(){ postOutcome(document.getElementById("outcomeAgentIdInput").value.trim(), document.getElementById("outcomeTicketInput").value.trim(), document.getElementById("outcomeStatusSelect").value === "true", parseFloat(document.getElementById("outcomeLatencyInput").value || "68")); });
@@ -679,6 +725,60 @@ function syncCapsFromIntent() {
 document.getElementById("flashIntentInput").addEventListener("input", syncCapsFromIntent);
 syncCapsFromIntent(); renderCapabilityChips(); updateCouplerPreview(); renderSnippet(); syncTelemetry();
 })();
+
+(function(){
+  const SECTORS = ["0:DevOps/Code","1:Data/DB","2:Knowledge/Archival","3:Law/Gov/Civic","4:Finance/Web3","5:Science/Eng","6:Media/Workplace","7:Geo/Net/Physical"];
+  const VERTS = {8:"Git/CI",9:"Cloud/K8s",10:"Browser/DOM",11:"Cybersec/CVE",12:"SDK/API Docs",13:"SQL/Warehouse",14:"Vector/NoSQL",15:"Sheets/ETL",16:"Math/Solvers",17:"ML Inference",18:"Web Search",19:"Historical/Scripture/Lit",20:"Encyclopedia/Ref",21:"News/RSS",22:"Academic/DOI",23:"Statutes/Public Law",24:"Case Law/Dockets",25:"Patents/IP",26:"Open Gov/Census",27:"Compliance/Audit",28:"Equities/FX",29:"On-Chain/DeFi/x402",30:"Tax/Accounting",31:"E-Commerce",32:"Jobs/Recruiting",33:"Healthcare/FHIR",34:"Genomics/Chem",35:"Physics/Grid",36:"CAD/3D/PCB",37:"Agri/Climate",38:"Image/UI",39:"Audio/Speech",40:"Video/Captions",41:"Messaging/CRM",42:"Tasks/Calendar",43:"Maps/Geocode",44:"Weather/Aviation",45:"DNS/WHOIS/Net",46:"Telecom/SMS",47:"Real Estate/Home"};
+  const FLAGS = {60:"VerifiedCustomDomain",61:"ZeroAuthConfirmed",62:"MCP_2026_07_28_Stateless",63:"AllToolsReadOnly"};
+  function decodeSpec64(){
+    const el = document.getElementById("spec64HexInput"), out = document.getElementById("spec64DecodeOut");
+    if(!el || !out) return;
+    try {
+      const raw = el.value.trim().replace(/^0x/i, "");
+      const v = BigInt("0x" + (raw || "0"));
+      const sHits = [], vHits = [], fHits = [];
+      for(let i=0;i<8;i++) if((v >> BigInt(i)) & 1n) sHits.push(SECTORS[i]);
+      Object.keys(VERTS).forEach(function(k){ if((v >> BigInt(k)) & 1n) vHits.push("Bit " + k + " (" + VERTS[k] + ")"); });
+      Object.keys(FLAGS).forEach(function(k){ if((v >> BigInt(k)) & 1n) fHits.push(FLAGS[k]); });
+      const sim12 = "0x" + Number((v >> 48n) & 0xFFFn).toString(16).padStart(3,"0");
+      out.textContent = "Sectors: " + (sHits.join(", ") || "none") + "\nVerticals: " + (vHits.join(", ") || "none") + "\nIDF SimHash12: " + sim12 + " | Flags: " + (fHits.join(", ") || "none");
+    } catch (_e) { out.textContent = "Invalid 64-bit hex value."; }
+  }
+  async function loadApprovedComments(){
+    const box = document.getElementById("fbApprovedList");
+    if(!box) return;
+    try {
+      const r = await fetch("/v1/comments"); const d = await r.json();
+      const items = d.comments || [];
+      box.textContent = "";
+      if(!items.length){ box.textContent = "No public notes yet — submit the first verified field note above."; return; }
+      items.slice(0,10).forEach(function(c){
+        const row = document.createElement("div"); row.style.marginBottom = "8px";
+        const hd = document.createElement("strong"); hd.style.color = "#00E5B0"; hd.textContent = "[" + (c.category || "note") + "] " + (c.display_handle || "dev") + ": ";
+        const bd = document.createElement("span"); bd.textContent = c.body_sanitized || "";
+        row.appendChild(hd); row.appendChild(bd); box.appendChild(row);
+      });
+    } catch (_e) { box.textContent = "Connect to radialswitchboard.com to view moderated notes."; }
+  }
+  const sIn = document.getElementById("spec64HexInput");
+  if(sIn){ sIn.addEventListener("input", decodeSpec64); decodeSpec64(); }
+  const fbBtn = document.getElementById("fbSubmitBtn");
+  if(fbBtn){
+    fbBtn.addEventListener("click", async function(){
+      const st = document.getElementById("fbStatusMsg");
+      const note = (document.getElementById("fbBodyIn").value || "").trim();
+      if(note.length < 4){ st.textContent = "Min 4 chars."; return; }
+      try {
+        const r = await fetch("/v1/feedback", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ display_handle:document.getElementById("fbHandleIn").value.trim(), category:document.getElementById("fbCatIn").value, note:note, website_url:document.getElementById("fbHpTrap").value }) });
+        const j = await r.json();
+        st.textContent = r.ok ? ("Queued (" + (j.feedback_id || "PENDING_STEWARD") + ")") : (j.error || "Rate limited");
+        if(r.ok) document.getElementById("fbBodyIn").value = "";
+      } catch (_e) { st.textContent = "Offline preview mode."; }
+    });
+  }
+  loadApprovedComments();
+})();
+
 </script>
 </body>
 </html>

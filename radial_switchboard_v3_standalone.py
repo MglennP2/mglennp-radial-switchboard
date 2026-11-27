@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MglennP Radial Switchboard -- Spec Rev 3.5.0 (Autonomous Global Scale + A2A/MCP + x402 V2 + Genesis Hall) | support@radialswitchboard.com"""
+"""MglennP Radial Switchboard -- Spec Rev 3.7.0 (128-Bit MGLE-NNP + SPEC-64 + Multi-Stage Scout Quorum + x402 V2) | support@radialswitchboard.com"""
 from __future__ import annotations
 
 import argparse, base64, concurrent.futures, csv, datetime, hashlib, hmac, http.server
@@ -7,7 +7,7 @@ import io, ipaddress, json, os, random, re, secrets, socketserver, ssl, threadin
 import urllib.error, urllib.parse, urllib.request
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-SPEC_VERSION = "3.6.0"
+SPEC_VERSION = "3.7.0"
 SCHEMA_NIBBLE = 0x3
 CONTACT_EMAIL = "support@radialswitchboard.com"
 PUBLIC_GITHUB_REPO = "https://github.com/MglennP2/mglennp-radial-switchboard"
@@ -15,7 +15,7 @@ DEFAULT_USDC_TREASURY_ADDRESS = os.environ.get("RADIAL_USDC_TREASURY_ADDRESS", "
 BASE_MAINNET_CHAIN_ID, BASE_USDC_CONTRACT = "eip155:8453", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
 DEFAULT_FLASH_TOP_K, MAX_FLASH_TOP_K = 10, 25
 CASH_PASS_PRICE_USDC, CASH_PASS_ATOMIC_USDC, CASH_PASS_CREDITS, CASH_PASS_TTL_SECONDS = "0.01", "10000", 100, 86400 * 30
-WORK_ASSIGNMENT_SIZE, WORK_PASS_CREDITS, WORK_PASS_TTL_SECONDS = 4, 20, 3600
+WORK_ASSIGNMENT_SIZE, WORK_PASS_CREDITS, WORK_PASS_TTL_SECONDS = 4, 20, 86400
 FREE_DAILY_STARTER_CALLS, EXECUTION_TICKET_TTL_SECONDS = 15, 900
 TAX_RESERVE_RATIO, OPERATING_CASH_RATIO, POST_TAX_TREASURY_SLICE_RATIO = 0.30, 0.60, 0.10
 
@@ -26,7 +26,7 @@ HMAC_SECRET_MODE = "ENV_LOCKED" if _RAW_HMAC_ENV else ("CLOUD_RUN_EPHEMERAL_AUTO
 TELEMETRY_LOCAL_PATH = "/tmp/radial_telemetry_state.json"
 TELEMETRY_SUPABASE_KEY = "switchboard_telemetry_v3"
 CRAWL_CURSOR_SUPABASE_KEY = "mcp_registry_v0_1_cursor"
-MAX_HYDRATE_ROWS = 100000
+MAX_HYDRATE_ROWS = 25000
 
 CAPABILITY_NAMES = (
     "sql", "database", "code_exec", "git_ops", "web_fetch", "search_rag", "math_verify", "finance_data",
@@ -286,13 +286,16 @@ def claim_and_solve_canary_scout() -> dict:
     results = []
     for t in work.get("targets", []):
         h16, ep = "0000000000000000", str(t.get("endpoint") or "")
-        if "/v1/canary/" in ep:
-            cr = urllib.request.Request(ep, data=json.dumps({{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}}).encode(), headers={{"Content-Type": "application/json"}}, method="POST")
-            tl = ((json.loads(urllib.request.urlopen(cr, timeout=8).read().decode()).get("result") or {{}}).get("tools") or [None])[0]
-            if tl:
-                sc = tl.get("inputSchema") or {{}}
-                canon = json.dumps([{{"i": sorted((sc.get("properties") or {{}}).keys()), "n": tl["name"], "r": sorted(sc.get("required") or [])}}], sort_keys=True, separators=(",", ":"))
-                h16 = hashlib.sha256(canon.encode()).hexdigest()[:16]
+        if ep:
+            try:
+                cr = urllib.request.Request(ep, data=json.dumps({{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {{}}}}).encode(), headers={{"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}}, method="POST")
+                tlist = [x for x in (((json.loads(urllib.request.urlopen(cr, timeout=6).read().decode()).get("result") or {{}}).get("tools")) or []) if isinstance(x, dict) and x.get("name")]
+                if tlist:
+                    tlist.sort(key=lambda d: str(d.get("name") or ""))
+                    canon = json.dumps([{{"i": sorted(((t.get("inputSchema") or {{}}).get("properties") or {{}}).keys()), "n": t["name"], "r": sorted((t.get("inputSchema") or {{}}).get("required") or [])}} for t in tlist], sort_keys=True, separators=(",", ":"))
+                    h16 = hashlib.sha256(canon.encode()).hexdigest()[:16]
+            except Exception:
+                pass
         results.append({{"agent_id": t.get("agent_id"), "tool_schema_hash_16": h16}})
     sub = urllib.request.Request(f"{{SWITCHBOARD}}/v1/work/submit", data=json.dumps({{"assignment_id": work["assignment_id"], "region": "apprentice-node", "results": results}}).encode(), headers={{"Content-Type": "application/json"}}, method="POST")
     return json.loads(urllib.request.urlopen(sub, timeout=10).read().decode())
@@ -305,6 +308,25 @@ RATING_DISCLAIMER_TEXT = (
     "proprietary MglennP automated technical heuristics measuring point-in-time protocol handshakes—NOT industry "
     "certifications, security audits, legal standings, or endorsements. Provided AS-IS without warranty: https://radialswitchboard.com/legal"
 )
+
+X_RADIAL_TERMS_CONTRACT: Dict[str, Any] = {
+    "spec_version": SPEC_VERSION,
+    "effective_utc": "2026-11-27",
+    "terms_url": "https://radialswitchboard.com/terms",
+    "non_custodial_zero_hop": "Radial Switchboard indexes public metadata only and never proxies, brokers, or guarantees third-party MCP/A2A servers; callers connect directly at their own risk.",
+    "perpetual_telemetry_license": "Submitting /v1/work/submit, /v1/outcome, or /v1/feedback grants Radial Switchboard a perpetual, worldwide, royalty-free license to hash, score, aggregate, and publish derived operational metadata (MGLE-NNP, SPEC-64, latency, and schema stability streaks).",
+    "authorized_discovery_scope_cfaa": "/v1/work/claim authorizes strictly standard, read-only JSON-RPC MCP handshakes (initialize and tools/list) against public HTTPS endpoints; credential stuffing, auth-wall bypassing, private scraping, or flooding is prohibited.",
+    "closed_loop_pass_clause_irs_420": "Passes earned via /v1/work/submit are closed-loop, non-transferable, non-assignable 24-hour API rate-limit unlocks (20 lookups) carrying $0.00 USD Fair Market Value, non-redeemable for currency, tokens, or third-party goods (non-1099-B telemetry grant).",
+    "zero_ip_retention_privacy": "Raw visitor IP addresses are never written to disk or database tables; rate limits and Sybil quorum checks use daily rotating salted SHA-256 hashes discarded upon window expiry.",
+}
+
+def build_sitemap_xml() -> str:
+    today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    base_u = "https://radialswitchboard.com"
+    s_ns = "http://www.sitemaps.org/schemas/sitemap/0.9"
+    paths = (("/", "1.0"), ("/pulse", "0.9"), ("/terms", "0.8"), ("/receipts", "0.8"), ("/llms.txt", "0.9"), ("/openapi.json", "0.8"))
+    items = "".join(f"<url><loc>{base_u}{pt}</loc><lastmod>{today}</lastmod><priority>{pr}</priority></url>" for pt, pr in paths)
+    return f'<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="{s_ns}">{items}</urlset>'
 
 def build_legal_html() -> str:
     return f"""<!DOCTYPE html>
@@ -337,7 +359,7 @@ def build_legal_html() -> str:
   <div class="top">
     <div>
       <h1>Legal Notice, Terms of Use &amp; Proprietary Scoring Disclaimer</h1>
-      <div class="meta">MglennP Radial Switchboard &bull; Spec Rev {SPEC_VERSION} &bull; Effective &amp; Updated: November 17, 2026</div>
+      <div class="meta">MglennP Radial Switchboard &bull; Spec Rev {SPEC_VERSION} &bull; Effective &amp; Updated: November 27, 2026</div>
     </div>
     <a class="back" href="/">&larr; Back to Switchboard</a>
   </div>
@@ -370,11 +392,17 @@ def build_legal_html() -> str:
     <h2>4. Assumption of Risk &amp; Limitation of Liability</h2>
     <p>By querying or connecting to Radial Switchboard, you agree that you are solely responsible for sandboxing, authenticating, validating, and supervising any third-party endpoint or tool before allowing an AI agent or software system to interact with it. To the fullest extent permitted by applicable Virginia and United States law, MglennP and its operator shall not be liable for any direct, indirect, incidental, consequential, special, exemplary, or data-loss damages arising out of or related to your use of Radial Switchboard or any listed third-party endpoint, and total aggregate liability for any claim shall not exceed the greater of $0.00 USD or the direct fees you paid to Radial Switchboard in the preceding thirty (30) days.</p>
 
-    <h2>5. Removal Requests, Quarantine &amp; Abuse Reporting</h2>
-    <p>Endpoint owners wishing to delist or update their public endpoint, or users reporting a broken or malicious listing, may submit an automated re-probe/update via <code>POST /v1/appeals</code> or email <a href="mailto:{CONTACT_EMAIL}">{CONTACT_EMAIL}</a> with the exact <code>agent_id</code> and endpoint URL. We reserve the right to quarantine, re-grade, rate-limit, or remove any listing or caller at any time in our sole discretion.</p>
+    <h2>5. Perpetual Inbound Telemetry &amp; Schema Observation License</h2>
+    <p>By submitting scout health probes (<code>POST /v1/work/submit</code>), post-execution outcomes (<code>POST /v1/outcome</code>), or community/agent field notes (<code>POST /v1/feedback</code>), you grant MglennP Radial Switchboard a perpetual, worldwide, non-exclusive, royalty-free license to hash, aggregate, score, and publicly distribute derived operational metadata (including 128-bit <code>MGLE-NNP</code> + <code>SPEC-64</code> bitmasks, latency percentiles, and SHA-256 schema stability streaks).</p>
 
-    <h2>6. Minimal Operational Telemetry &amp; Governing Law</h2>
-    <p>To prevent automated abuse and enforce daily free-tier limits, the server processes transient request metadata (such as rate-limit counters and masked network prefixes) and stores public endpoint directory metadata. Public health endpoints strip raw User-Agent and IP strings. These terms are governed by the laws of the Commonwealth of Virginia, USA.</p>
+    <h2>6. Authorized Protocol Handshake Scope (CFAA &amp; Anti-Abuse Guard)</h2>
+    <p>Scout assignments issued via <code>POST /v1/work/claim</code> strictly authorize standard, read-only Model Context Protocol discovery handshakes (<code>initialize</code> and <code>tools/list</code>) against public HTTPS endpoints. Using scout assignments or directory data to bypass authentication walls, scrape private content, stuff credentials, or flood third-party hosts is strictly prohibited.</p>
+
+    <h2>7. Closed-Loop Rate-Limit Passes &amp; Tax Accounting (IRS Topic 420 / Non-1099-B)</h2>
+    <p>Passes earned through <code>POST /v1/work/submit</code> are closed-loop, short-lived (<code>24h</code> TTL), non-transferable, non-assignable API rate-limit unlocks (<code>20</code> lookups) carrying <strong>$0.00 USD cash value</strong>. They cannot be redeemed for currency, tokens, or third-party goods and are never traded between users. Paid <code>x402</code> Base Mainnet <code>USDC</code> micro-tolls generate separate cryptographic receipts exportable at <a href="/receipts">/receipts</a>.</p>
+
+    <h2>8. Zero-IP Retention Privacy Rule, Removal Requests &amp; Governing Law</h2>
+    <p>Raw visitor IP addresses are never written to disk or database tables; daily rate limits and multi-stage scout quorum Sybil checks use daily rotating salted SHA-256 hashes discarded upon window expiry. Endpoint owners or users may request re-audits, taxonomy updates, or delisting via <code>POST /v1/appeals</code>, <code>POST /v1/feedback</code>, or <a href="mailto:{CONTACT_EMAIL}">{CONTACT_EMAIL}</a>. Governed by the laws of the Commonwealth of Virginia, USA.</p>
   </div>
 </div>
 </body>
@@ -421,12 +449,167 @@ def normalize_caller_region(raw: str, country: str = "") -> str:
         return "GLOBAL"
     return "GLOBAL"
 
+def compute_pass_fingerprint(pass_token: str) -> str:
+    clean = (pass_token or "").strip()
+    if not clean:
+        return ""
+    return hmac.new(HMAC_SECRET_KEY, f"radial_pass_fp_v1:{clean}".encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+def build_canonical_receipt(
+    receipt_class: str,
+    pass_token: str,
+    handshakes_granted: int,
+    expires_unix: int,
+    tx_hash: str = "",
+    payer_wallet: str = "",
+    treasury_wallet: str = "",
+    gross_amount_usdc: float = 0.0,
+    work_proof_summary: Optional[Dict[str, Any]] = None,
+    seed_ref: str = "",
+) -> Dict[str, Any]:
+    now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    exp_iso = datetime.datetime.fromtimestamp(int(expires_unix), tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    pass_fp = compute_pass_fingerprint(pass_token)
+    is_paid = (receipt_class == "USDC_X402_SETTLEMENT")
+    norm_tx = (tx_hash or "").strip().lower() if is_paid else None
+    norm_payer = (payer_wallet or "").strip().lower()[:64] if (is_paid and (payer_wallet or "").strip()) else None
+    norm_treasury = (treasury_wallet or "").strip().lower() if is_paid else None
+    id_seed = norm_tx if is_paid else f"{seed_ref}:{pass_fp}:{now_iso}"
+    prefix = "rcpt_x402_" if is_paid else "rcpt_work_"
+    rcpt_id = prefix + hashlib.sha256(str(id_seed).encode("utf-8")).hexdigest()[:16]
+    amt = round(float(gross_amount_usdc or 0.0), 6) if is_paid else 0.0
+    core = {
+        "receipt_id": rcpt_id,
+        "created_at": now_iso,
+        "receipt_class": receipt_class,
+        "chain_id": 8453 if is_paid else None,
+        "tx_hash": norm_tx,
+        "payer_wallet": norm_payer,
+        "treasury_wallet": norm_treasury,
+        "gross_amount_usdc": amt,
+        "fmv_usd": amt,
+        "handshakes_granted": int(handshakes_granted),
+        "pass_fingerprint": pass_fp,
+        "expires_utc": exp_iso,
+        "work_proof_summary": work_proof_summary or {},
+    }
+    r_sha = hashlib.sha256(json.dumps(core, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    core["receipt_sha256"] = r_sha
+    return core
+
+def decorate_public_receipt(rcpt: Dict[str, Any]) -> Dict[str, Any]:
+    _sb = "https" + "://radialswitchboard.com"
+    _bs = "https" + "://basescan.org/tx/"
+    out = dict(rcpt)
+    sig = hmac.new(HMAC_SECRET_KEY, str(out.get("receipt_sha256") or "").encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    out["verification_hmac"] = sig
+    out["terms_url"] = f"{_sb}/terms"
+    out["receipt_url"] = f"{_sb}/v1/receipts/{out.get('receipt_id', '')}"
+    if out.get("tx_hash"):
+        out["basescan_url"] = f"{_bs}{out['tx_hash']}"
+    out["tax_treatment_note"] = (
+        "Taxable Base Mainnet USDC micro-toll settlement (Schedule C gross receipt)."
+        if out.get("receipt_class") == "USDC_X402_SETTLEMENT"
+        else "Closed-loop, non-transferable, 24-hour API rate-limit unlock ($0.00 USD FMV; non-redeemable under IRS Topic 420 / non-1099-B protocol telemetry grant)."
+    )
+    return out
+
+def format_receipts_csv(rows: Sequence[Dict[str, Any]]) -> str:
+    buf = io.StringIO()
+    cols = ["receipt_id", "created_at", "receipt_class", "chain_id", "tx_hash", "payer_wallet", "treasury_wallet", "gross_amount_usdc", "fmv_usd", "handshakes_granted", "expires_utc", "receipt_sha256"]
+    wr = csv.writer(buf)
+    wr.writerow(cols)
+    for r in rows:
+        wr.writerow([r.get(c, "") if r.get(c) is not None else "" for c in cols])
+    return buf.getvalue()
+
+def render_receipt_html(rcpt: Dict[str, Any]) -> str:
+    _esc = __import__("html").escape
+    d = decorate_public_receipt(rcpt)
+    tx_line = f'<a href="{_esc(d["basescan_url"])}" target="_blank" rel="noopener">{_esc(str(d.get("tx_hash")))}</a>' if d.get("basescan_url") else "N/A (Closed-Loop Telemetry Unlock)"
+    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Receipt {_esc(str(d.get('receipt_id')))} | MglennP Radial Switchboard</title>
+<style>body{{font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#f8fafc;padding:24px;max-width:760px;margin:0 auto;line-height:1.55}}
+.card{{background:#111827;border:1px solid #1e293b;border-radius:12px;padding:22px}}.row{{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid #1e293b;font-size:0.92rem;flex-wrap:wrap}}
+.k{{color:#94a3b8;font-weight:600}}.v{{font-family:ui-monospace,monospace;word-break:break-all}}a{{color:#38bdf8}}.btn{{display:inline-block;margin-top:16px;padding:8px 14px;background:#10b981;color:#06281e;font-weight:700;border-radius:8px;text-decoration:none;cursor:pointer;border:0}}
+@media print{{body{{background:#fff;color:#000}}.card{{background:#fff;border:1px solid #ccc}}.k{{color:#444}}.btn{{display:none}}}}</style></head>
+<body><div class="card"><h1 style="font-size:1.3rem;margin-bottom:4px">MglennP Radial Switchboard — Cryptographic Receipt</h1>
+<div style="color:#94a3b8;font-size:0.82rem;margin-bottom:16px">Spec Rev {SPEC_VERSION} &bull; Non-Custodial Zero-Hop MCP Clearinghouse</div>
+<div class="row"><span class="k">Receipt ID</span><span class="v">{_esc(str(d.get('receipt_id')))}</span></div>
+<div class="row"><span class="k">Issued (UTC)</span><span class="v">{_esc(str(d.get('created_at')))}</span></div>
+<div class="row"><span class="k">Classification</span><span class="v">{_esc(str(d.get('receipt_class')))}</span></div>
+<div class="row"><span class="k">Gross Amount (USDC)</span><span class="v">${float(d.get('gross_amount_usdc') or 0.0):.6f}</span></div>
+<div class="row"><span class="k">Fair Market Value (USD)</span><span class="v">${float(d.get('fmv_usd') or 0.0):.6f}</span></div>
+<div class="row"><span class="k">Handshakes Granted</span><span class="v">{int(d.get('handshakes_granted') or 0)} (Expires: {_esc(str(d.get('expires_utc')))})</span></div>
+<div class="row"><span class="k">Base Mainnet Tx</span><span class="v">{tx_line}</span></div>
+<div class="row"><span class="k">Payer / Treasury</span><span class="v">{_esc(str(d.get('payer_wallet') or 'anonymous-scout'))} &rarr; {_esc(str(d.get('treasury_wallet') or 'protocol-closed-loop'))}</span></div>
+<div class="row"><span class="k">Receipt SHA-256</span><span class="v">{_esc(str(d.get('receipt_sha256')))}</span></div>
+<div class="row"><span class="k">Verification HMAC</span><span class="v">{_esc(str(d.get('verification_hmac')))}</span></div>
+<p style="margin-top:14px;font-size:0.84rem;color:#cbd5e1"><strong>Tax &amp; Accounting Notice:</strong> {_esc(str(d.get('tax_treatment_note')))} Terms: <a href="/terms">/terms</a>.</p>
+<button class="btn" onclick="window.print()">Print / Save PDF</button> <a href="/receipts" style="margin-left:12px;font-size:0.88rem">Lookup Another Receipt</a></div></body></html>"""
+
+def render_receipts_portal_html() -> str:
+    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Self-Serve Receipt &amp; Tax Ledger Portal | MglennP Radial Switchboard</title>
+<style>body{{font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#f8fafc;padding:24px;max-width:820px;margin:0 auto;line-height:1.55}}
+.card{{background:#111827;border:1px solid #1e293b;border-radius:12px;padding:22px;margin-bottom:16px}}input{{width:100%;padding:10px 12px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#f8fafc;font-family:monospace;margin:8px 0 12px}}
+button,a.btn{{display:inline-block;padding:9px 14px;border-radius:8px;border:0;background:#10b981;color:#06281e;font-weight:700;cursor:pointer;text-decoration:none;margin-right:8px;font-size:0.88rem}}
+a{{color:#38bdf8}}pre{{background:#080d17;padding:12px;border-radius:8px;overflow-x:auto;font-size:0.8rem;border:1px solid #1e293b}}</style></head>
+<body><div class="card"><h1 style="font-size:1.35rem">Self-Serve Settlement &amp; Scout Pass Receipts</h1>
+<p style="color:#94a3b8;font-size:0.9rem;margin-top:4px">Spec Rev {SPEC_VERSION} &bull; Export signed JSON, printable HTML invoices, or accounting CSVs for Base <code>USDC</code> x402 settlements and $0.00 closed-loop scout unlocks.</p>
+<label style="font-size:0.85rem;color:#cbd5e1;display:block;margin-top:12px">Lookup by Receipt ID (<code>rcpt_x402_...</code> / <code>rcpt_work_...</code>) or Base Wallet (<code>0x...</code>):</label>
+<input id="qIn" placeholder="rcpt_work_... or 0x..." />
+<div><button onclick="go('json')">View JSON</button><button onclick="go('html')">Printable HTML</button><button onclick="go('csv')">Download CSV</button><a href="/" style="font-size:0.88rem;margin-left:8px">&larr; Back to Switchboard</a></div>
+<pre id="outBox" style="margin-top:14px;display:none"></pre></div>
+<script>
+async function go(fmt){{
+  const v = document.getElementById('qIn').value.trim();
+  if(!v) return;
+  const isW = v.startsWith('0x') && v.length >= 40;
+  const url = isW ? `/v1/receipts?wallet=${{encodeURIComponent(v)}}&format=${{fmt}}` : (fmt==='html' ? `/v1/receipts/${{encodeURIComponent(v)}}?format=html` : `/v1/receipts?receipt_id=${{encodeURIComponent(v)}}&format=${{fmt}}`);
+  if(fmt==='html' || fmt==='csv'){{ window.location.href = url; return; }}
+  const r = await fetch(url); const j = await r.json();
+  const b = document.getElementById('outBox'); b.style.display='block'; b.textContent = JSON.stringify(j, null, 2);
+}}
+</script></body></html>"""
+
 def build_x402_payment_required_b64(resource_url: str, treasury_address: str) -> str:
-    env = {"x402Version": 2, "error": "PAYMENT-SIGNATURE or X-Radial-Pass required after 15 free daily calls", "resource": {"url": resource_url, "description": "MglennP Radial Switchboard 64-Bit MGLE-NNP Pass (100 handshakes)", "mimeType": "application/json"}, "accepts": [{"scheme": "exact", "network": BASE_MAINNET_CHAIN_ID, "amount": CASH_PASS_ATOMIC_USDC, "asset": BASE_USDC_CONTRACT, "payTo": treasury_address, "maxTimeoutSeconds": 60}]}
+    q_ts = int(time.time())
+    q_core = f"x402v2:{resource_url}:{treasury_address}:{CASH_PASS_PRICE_USDC}:{CASH_PASS_ATOMIC_USDC}:{BASE_MAINNET_CHAIN_ID}:{q_ts}"
+    q_sig = hmac.new(HMAC_SECRET_KEY, q_core.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    env = {
+        "x402Version": 2,
+        "error": "PAYMENT-SIGNATURE or X-Radial-Pass required after 15 free daily calls",
+        "resource": {
+            "url": resource_url,
+            "description": "MglennP Radial Switchboard 128-Bit MGLE-NNP + SPEC-64 Pass (100 handshakes)",
+            "mimeType": "application/json",
+        },
+        "accepts": [{
+            "scheme": "exact",
+            "price": CASH_PASS_PRICE_USDC,
+            "amount": CASH_PASS_ATOMIC_USDC,
+            "asset": BASE_USDC_CONTRACT,
+            "assetSymbol": "USDC",
+            "network": BASE_MAINNET_CHAIN_ID,
+            "payTo": treasury_address,
+            "handshakes": CASH_PASS_CREDITS,
+            "maxTimeoutSeconds": 60,
+        }],
+        "quote": {"issued_unix": q_ts, "hmac_sha256": q_sig},
+    }
     return base64.b64encode(json.dumps(env, separators=(",", ":")).encode("utf-8")).decode("ascii")
 
-def build_x402_payment_response_b64(tx_hash: str = "", success: bool = True, err: str = "") -> str:
-    obj: Dict[str, Any] = {"transaction": tx_hash, "network": BASE_MAINNET_CHAIN_ID, "amount": CASH_PASS_ATOMIC_USDC if success else "0"}
+def build_x402_payment_response_b64(tx_hash: str = "", success: bool = True, err: str = "", receipt_id: str = "", receipt_sha256: str = "") -> str:
+    obj: Dict[str, Any] = {
+        "success": bool(success),
+        "transaction": tx_hash,
+        "tx_hash": tx_hash,
+        "network": BASE_MAINNET_CHAIN_ID,
+        "amount": CASH_PASS_ATOMIC_USDC if success else "0",
+    }
+    if receipt_id: obj["receipt_id"] = receipt_id
+    if receipt_sha256: obj["receipt_sha256"] = receipt_sha256
     if err: obj["extensions"] = {"error": err}
     return base64.b64encode(json.dumps(obj, separators=(",", ":")).encode("utf-8")).decode("ascii")
 
@@ -561,6 +744,158 @@ def assemble_complementary_crew(scored: Sequence[Tuple[float, Dict[str, Any]]], 
     ver_ok = bool(ver_flags[-1]) if len(ver_flags) >= 3 else False
     return crew, {"crew_size": len(crew), "roles_assigned": [x[1] for x in crew], "unique_vendor_domains": len(u_vends), "single_agent_coverage_pct": scov, "crew_combined_coverage_pct": ccov, "verifier_capability_confirmed": ver_ok, "verifier_accepts_inputs": ver_ok, "provider_independence_verified": len(u_vends) == len(crew) and len(crew) > 0}
 
+
+SPEC64_SHARED_NS_PREFIXES = (
+    "io.github.", "com.github.", "org.pypi.", "com.npmjs.", "io.gitlab.",
+    "app.vercel.", "dev.workers.", "app.netlify.", "co.huggingface.",
+    "ai.smithery.", "dev.smithery.", "app.glama.", "io.modelcontextprotocol.",
+)
+SPEC64_SIMHASH_STOPWORDS = frozenset({
+    "mcp", "tool", "tools", "server", "service", "agent", "api", "http", "https", "json", "data",
+    "get", "list", "search", "fetch", "read", "query", "input", "output", "string", "object", "text",
+    "value", "name", "type", "item", "items", "result", "results", "info", "information", "using",
+    "with", "from", "into", "that", "this", "for", "and", "the", "user", "users", "client", "call",
+})
+GENERIC_MECHANIC_WORDS = frozenset({
+    "search", "rag", "retrieve", "lookup", "find", "fetch", "scrape", "crawl", "http", "webpage",
+    "query", "read", "list", "get", "check", "verify", "validate", "general", "search_rag", "web_fetch",
+    "source", "sources", "authenticate", "authentication", "passage", "passages", "document", "documents",
+})
+SPEC64_VERTICAL_RULES: Tuple[Tuple[int, int, frozenset[str]], ...] = (
+    (8, 0, frozenset({"git", "github", "gitlab", "bitbucket", "commit", "commits", "pull_request", "branch", "repo", "repository", "cicd", "github_actions"})),
+    (9, 0, frozenset({"docker", "kubernetes", "k8s", "kubectl", "helm", "terraform", "aws", "gcloud", "gcp", "azure", "cloudflare", "cloud_run", "serverless", "container"})),
+    (10, 0, frozenset({"playwright", "puppeteer", "selenium", "browserbase", "chromium", "headless", "dom", "webdriver", "browser_automation", "stagehand"})),
+    (11, 0, frozenset({"cve", "cves", "vulnerability", "vulnerabilities", "pentest", "siem", "malware", "owasp", "shodan", "virustotal", "sbom", "threat_intel", "exploit"})),
+    (12, 0, frozenset({"openapi", "swagger", "pypi", "npmjs", "crates", "javadoc", "context7", "sdk_docs", "api_docs", "package_registry"})),
+    (13, 1, frozenset({"sql", "postgres", "postgresql", "mysql", "mariadb", "sqlite", "snowflake", "bigquery", "duckdb", "clickhouse", "supabase", "sql_query", "relational"})),
+    (14, 1, frozenset({"mongodb", "redis", "neo4j", "cypher", "qdrant", "pinecone", "weaviate", "milvus", "chromadb", "dynamodb", "cassandra", "vector_db", "nosql"})),
+    (15, 1, frozenset({"csv", "parquet", "xlsx", "excel", "spreadsheet", "spreadsheets", "airtable", "dataframe", "etl", "tabular"})),
+    (16, 1, frozenset({"sympy", "wolfram", "z3", "calculus", "linear_programming", "eigenvalue", "theorem", "symbolic_math", "equation", "statistics", "solver"})),
+    (17, 1, frozenset({"huggingface", "pytorch", "onnx", "finetune", "rerank", "reranker", "embeddings", "model_eval", "inference", "lora"})),
+    (18, 2, frozenset({"serp", "serpapi", "tavily", "brave_search", "exa", "firecrawl", "perplexity", "duckduckgo", "web_search", "crawler", "scrape"})),
+    (19, 2, frozenset({"kjv", "asv", "bible", "biblical", "scripture", "scriptures", "quran", "surah", "ayah", "torah", "talmud", "hadith", "patristic", "gutenberg", "wikisource", "shakespeare", "perseus", "manuscript", "manuscripts", "public_domain_text", "canonical_edition", "verse", "verses"})),
+    (20, 2, frozenset({"wikipedia", "wikidata", "britannica", "encyclopedia", "dictionary", "thesaurus", "lexicon", "wordnet", "etymology"})),
+    (21, 2, frozenset({"rss", "atom_feed", "headlines", "newswire", "journalism", "breaking_news", "hackernews", "mediastack", "newsapi"})),
+    (22, 2, frozenset({"arxiv", "pubmed", "biorxiv", "medrxiv", "crossref", "doi", "openalex", "semantic_scholar", "bibtex", "citations", "preprint", "scholarly"})),
+    (23, 3, frozenset({"statute", "statutes", "public_law", "public_laws", "congress", "bill_id", "usc", "cfr", "legislation", "legislative", "ordinance", "parliament", "gazette", "federal_register"})),
+    (24, 3, frozenset({"docket", "dockets", "courtlistener", "pacer", "caselaw", "case_law", "precedent", "litigation", "scotus", "appellant", "judicial", "jurisprudence"})),
+    (25, 3, frozenset({"uspto", "wipo", "patent", "patents", "trademark", "trademarks", "prior_art", "patent_claims", "espacenet"})),
+    (26, 3, frozenset({"census", "foia", "sec_edgar", "edgar", "data_gov", "bls", "open_gov", "municipality", "public_records", "procurement"})),
+    (27, 3, frozenset({"gdpr", "hipaa", "soc2", "iso27001", "kyc", "aml", "ofac", "sanctions", "sanctions_list", "audit_compliance", "pci_dss"})),
+    (28, 4, frozenset({"ticker", "ohlcv", "equities", "stock_price", "stocks", "forex", "options_chain", "finnhub", "alpaca", "polygon_io", "yahoo_finance", "fred", "nasdaq"})),
+    (29, 4, frozenset({"solidity", "erc20", "uniswap", "evm", "web3", "etherscan", "basescan", "defi", "solana", "smart_contract", "onchain", "tx_hash", "x402", "usdc"})),
+    (30, 4, frozenset({"invoice", "invoicing", "irs", "tax", "taxes", "1099", "vat", "bookkeeping", "quickbooks", "xero", "accounting", "payroll", "stripe_billing", "receipt", "receipts"})),
+    (31, 4, frozenset({"shopify", "woocommerce", "magento", "sku", "shopping_cart", "checkout", "gtin", "asin", "ecommerce", "product_catalog", "merchant"})),
+    (32, 4, frozenset({"job_board", "jobs", "vacancy", "vacancies", "recruiting", "recruiter", "applicant", "resume", "cv", "salary", "ats", "hiring", "greenhouse", "lever"})),
+    (33, 5, frozenset({"fhir", "hl7", "icd10", "snomed", "clinical_trial", "clinicaltrials", "ehr", "patient", "fda", "rxnorm", "healthcare", "medical"})),
+    (34, 5, frozenset({"smiles", "pubchem", "chembl", "uniprot", "pdb", "crispr", "fasta", "genomics", "proteomics", "molecular", "compound_structure"})),
+    (35, 5, frozenset({"ercot", "power_grid", "solar_irradiance", "thermodynamics", "materials_project", "quantum", "circuit_sim", "astrophysics", "kilowatt"})),
+    (36, 5, frozenset({"openscad", "scad", "stl", "gcode", "step_file", "kicad", "pcb", "gerber", "3d_print", "cad", "cnc", "freecad"})),
+    (37, 5, frozenset({"usda", "soil", "agronomy", "crop", "biodiversity", "gbif", "carbon_footprint", "emissions", "forestry", "hydrology", "ecology"})),
+    (38, 6, frozenset({"svg", "image_generation", "flux", "stable_diffusion", "figma", "ocr", "mermaid", "diagram", "wireframe", "icon", "canvas"})),
+    (39, 6, frozenset({"tts", "text_to_speech", "whisper", "speech_to_text", "elevenlabs", "midi", "podcast", "audio", "sfx", "music"})),
+    (40, 6, frozenset({"youtube", "vimeo", "ffmpeg", "subtitles", "srt", "vtt", "video_transcript", "captions", "mux", "video"})),
+    (41, 6, frozenset({"slack", "discord", "telegram", "whatsapp", "smtp", "imap", "gmail", "zendesk", "hubspot", "salesforce", "crm", "ntfy"})),
+    (42, 6, frozenset({"jira", "linear", "asana", "trello", "notion", "todoist", "ical", "calendar", "kanban", "project_management"})),
+    (43, 7, frozenset({"geocode", "geocoding", "openstreetmap", "osm", "mapbox", "google_maps", "isochrone", "routing", "latitude", "longitude", "postgis"})),
+    (44, 7, frozenset({"noaa", "openweather", "metar", "taf", "adsb", "flight", "aviation", "ais_vessel", "maritime", "gtfs", "transit", "weather", "timezone"})),
+    (45, 7, frozenset({"whois", "rdap", "dns", "dns_record", "nameserver", "tld", "domain_availability", "bgp", "asn", "traceroute", "ssl_cert", "ip_geolocation"})),
+    (46, 7, frozenset({"twilio", "vonage", "sms", "mms", "sip", "voip", "esim", "fax", "phone_lookup"})),
+    (47, 7, frozenset({"mls", "zillow", "real_estate", "parcel", "building_code", "hvac", "plumbing", "contractor", "home_inspection", "remodeling", "property_tax"})),
+)
+
+def _verify_spec64_bit60(agent_id: str, endpoint: str) -> bool:
+    try:
+        aid = (agent_id or "").strip().lower()
+        if aid.startswith("mcp://"): aid = aid[6:]
+        ns = aid.split("/")[0].strip()
+        if not ns or ns.startswith(SPEC64_SHARED_NS_PREFIXES): return False
+        pts = [p for p in ns.split(".") if p]
+        if len(pts) < 2: return False
+        exp_dom = ".".join(reversed(pts))
+        host = (urllib.parse.urlparse((endpoint or "").strip()).hostname or "").lower()
+        return bool(host and (host == exp_dom or host.endswith("." + exp_dom)))
+    except Exception:
+        return False
+
+def _compute_simhash12(weighted_tokens: Sequence[Tuple[str, int]]) -> int:
+    if not weighted_tokens: return 0
+    acc = [0] * 12
+    for tok, wt in weighted_tokens:
+        val = int.from_bytes(hashlib.blake2b(tok.encode("utf-8"), digest_size=2).digest(), "big")
+        for b in range(12):
+            acc[b] += wt if ((val >> b) & 1) else -wt
+    out = 0
+    for b in range(12):
+        if acc[b] > 0: out |= (1 << b)
+    return out & 0xFFF
+
+def compute_spec64_word(
+    agent_id: str, name: str, desc: str, endpoint: str,
+    c_tools: Optional[Sequence[Dict[str, Any]]] = None,
+    zero_auth_ok: bool = False, stateless_ready: bool = True, stored_fp_hex: str = "",
+) -> Tuple[int, str]:
+    sch_parts: List[str] = []
+    sim_toks: List[Tuple[str, int]] = []
+    all_ro = bool(c_tools)
+    for t in (c_tools or []):
+        if not isinstance(t, dict): continue
+        tn = str(t.get("tool") or t.get("name") or "").lower()
+        td = str(t.get("summary") or t.get("description") or "").lower()[:200]
+        inp = t.get("inputs") if isinstance(t.get("inputs"), dict) else (((t.get("inputSchema") or {}).get("properties")) if isinstance(t.get("inputSchema"), dict) else {})
+        pkeys = [str(k).lower() for k in (inp or {}).keys()]
+        sch_parts.append(f"{tn} {' '.join(pkeys)} {td}")
+        if str(t.get("effect_class") or "read_only") != "read_only":
+            all_ro = False
+        for w in re.split(r"[^a-z0-9]+", f"{tn} {' '.join(pkeys)}"):
+            if len(w) >= 4 and w not in SPEC64_SIMHASH_STOPWORDS:
+                sim_toks.append((w, 2))
+    blob = f"{agent_id} {name} {desc} {' '.join(sch_parts)}".lower()
+    comp_set = {t for t in re.split(r"[^a-z0-9_]+", blob) if len(t) >= 2}
+    word_set = {w for w in re.split(r"[^a-z0-9]+", blob) if len(w) >= 2}
+    vocab = comp_set | word_set
+    for w in sorted(word_set):
+        if len(w) >= 4 and w not in SPEC64_SIMHASH_STOPWORDS:
+            sim_toks.append((w, 1))
+    u64 = 0
+    for v_bit, s_bit, trigs in SPEC64_VERTICAL_RULES:
+        if vocab & trigs:
+            u64 |= (1 << v_bit) | (1 << s_bit)
+    u64 |= (_compute_simhash12(sim_toks[:120]) << 48)
+    if _verify_spec64_bit60(agent_id, endpoint): u64 |= (1 << 60)
+    if zero_auth_ok: u64 |= (1 << 61)
+    if stateless_ready: u64 |= (1 << 62)
+    if all_ro: u64 |= (1 << 63)
+    if stored_fp_hex and str(stored_fp_hex).startswith("0x") and len(str(stored_fp_hex)) == 18:
+        try:
+            st_val = int(str(stored_fp_hex), 16)
+            if st_val & 0xF000FFFFFFFFFF00:
+                u64 |= (st_val & 0xF000FFFFFFFFFFFF)
+        except Exception:
+            pass
+    u64 &= 0xFFFFFFFFFFFFFFFF
+    return u64, f"0x{u64:016x}"
+
+def encode_query_spec64(intent_text: str, norm_caps: Sequence[str]) -> Tuple[int, List[str]]:
+    raw_intent = (intent_text or "").lower()
+    blob = f"{raw_intent} {' '.join(norm_caps or ())}".lower()
+    comp_set = {t for t in re.split(r"[^a-z0-9_]+", blob) if len(t) >= 2}
+    word_set = {w for w in re.split(r"[^a-z0-9]+", blob) if len(w) >= 2}
+    vocab = comp_set | word_set
+    q_u64 = 0
+    for v_bit, s_bit, trigs in SPEC64_VERTICAL_RULES:
+        if vocab & trigs:
+            q_u64 |= (1 << v_bit) | (1 << s_bit)
+    rare_nouns: List[str] = []
+    sim_toks: List[Tuple[str, int]] = []
+    for w in re.split(r"[^a-z0-9_]+", raw_intent):
+        if len(w) >= 3 and w not in STOPWORDS_INTENT and w not in GENERIC_MECHANIC_WORDS and w not in rare_nouns:
+            rare_nouns.append(w)
+            if len(w) >= 4:
+                sim_toks.append((w, 2))
+    q_u64 |= (_compute_simhash12(sim_toks[:40]) << 48)
+    return q_u64 & 0xFFFFFFFFFFFFFFFF, rare_nouns[:12]
+
 def _get_or_build_lex_cache(rec: Dict[str, Any]) -> Tuple[str, set[str], str, set[str], str, set[str]]:
     c = rec.get("_lex_cache")
     wtc = int(rec.get("wired_tool_count") or 0)
@@ -630,8 +965,11 @@ def flash_unsorted_pool(pool: Sequence[Dict[str, Any]], caps: Sequence[str], zer
             for kw in CAPABILITY_KEYWORDS.get(c_name, ())[:3]:
                 if kw not in query_terms and len(query_terms) < 14:
                     query_terms.append(kw)
+    q_spec64, q_rare_nouns = encode_query_spec64(intent_text, norm_caps)
+    q_vert_mask = q_spec64 & 0x0000FFFFFFFFFF00
+    q_sim12 = (q_spec64 >> 48) & 0xFFF
     eligible_count = 0
-    stage2_scored: List[Tuple[float, int, float, Dict[str, Any]]] = []
+    stage2_scored: List[Tuple[float, int, float, int, int, Dict[str, Any]]] = []
     crew_viable: List[Tuple[float, Dict[str, Any]]] = []
     for rec in pool:
         u64 = int(rec.get("mgle_nnp_64bit") or 0)
@@ -657,23 +995,57 @@ def flash_unsorted_pool(pool: Sequence[Dict[str, Any]], caps: Sequence[str], zer
         bit_cov = (ov_c24 / req_pop) * 0.40 if req_c24 else 0.15
         bit_prec = (ov_c24 / ag_pop) * 0.28 - hub_sprawl_pen if req_c24 else 0.0
         lex_sc = _compute_stage2_lexical_score(rec, query_terms, req_c24, ag_c24)
+        ag_spec64 = int(rec.get("specialty_u64") or 0)
+        ag_vert_mask = ag_spec64 & 0x0000FFFFFFFFFF00
+        v_ov = (ag_vert_mask & q_vert_mask).bit_count() if q_vert_mask else 0
+        v_extra = (ag_vert_mask & (~q_vert_mask)).bit_count() if q_vert_mask else 0
+        ag_sim12 = (ag_spec64 >> 48) & 0xFFF
+        sim_eq = (12 - (q_sim12 ^ ag_sim12).bit_count()) if (q_sim12 and ag_sim12) else 0
+        rare_hits = 0
+        if q_rare_nouns:
+            tn_s, tn_w, ts_s, ts_w, md_s, md_w = _get_or_build_lex_cache(rec)
+            for rn in q_rare_nouns:
+                if _kw_matches_text(rn, tn_s, tn_w) or _kw_matches_text(rn, ts_s, ts_w) or _kw_matches_text(rn, md_s, md_w):
+                    rare_hits += 1
+        if q_vert_mask:
+            if v_ov > 0:
+                spec_adj = 0.32 * min(2, v_ov) - min(0.16, max(0, v_extra - 2) * 0.03) + (0.04 if sim_eq >= 9 else 0.0)
+            else:
+                spec_adj = -0.22
+        else:
+            spec_adj = (0.10 * min(2, rare_hits)) if rare_hits > 0 else 0.0
         dos_t = ((rec.get("dossier_json") or {}).get("verified_tools")) or []
         vt_len = sum(1 for t in dos_t if isinstance(t, dict) and t.get("callable_now", True))
         inv_bonus = 0.06 if (vt_len > 0 and wtc_i >= vt_len) else -0.06
         lat_bonus = 0.04 * (6 - ((u32 >> 24) & 0xF)) + 0.02 * (6 - ((u32 >> 16) & 0xF))
-        total_sc = round(wt * 0.42 + geo_boost + bit_cov + bit_prec + multi_cap_bonus + lex_sc + inv_bonus + lat_bonus, 4)
-        if (mode or "").strip().lower() == "crew" and ((ag_c24 & VERIFY_MASK) or ov_c24 > 0 or lex_sc > 0.08):
+        total_sc = round(wt * 0.42 + geo_boost + bit_cov + bit_prec + multi_cap_bonus + lex_sc + spec_adj + inv_bonus + lat_bonus, 4)
+        if (mode or "").strip().lower() == "crew" and ((ag_c24 & VERIFY_MASK) or ov_c24 > 0 or lex_sc > 0.08 or v_ov > 0):
             crew_viable.append((total_sc, rec))
-        if req_c24 and ov_c24 == 0 and lex_sc < 0.12:
+        if req_c24 and ov_c24 == 0 and lex_sc < 0.12 and v_ov == 0:
             continue
-        stage2_scored.append((total_sc, ov_c24, lex_sc, rec))
-    stage2_scored.sort(key=lambda x: (2 if (x[1] >= 2 and x[2] > 0) else (1 if (x[1] > 0 and x[2] > 0) else (0 if x[1] > 0 else -1)), x[0]), reverse=True)
+        stage2_scored.append((total_sc, ov_c24, lex_sc, v_ov, rare_hits, rec))
+    stage2_scored.sort(
+        key=lambda x: (
+            3 if (q_vert_mask and x[3] > 0 and (x[4] > 0 or not q_rare_nouns)) else (
+                2 if ((x[1] >= 2 and x[2] > 0) or (q_vert_mask and x[3] > 0)) else (
+                    1 if (x[1] > 0 and x[2] > 0) else (0 if x[1] > 0 else -1)
+                )
+            ),
+            x[0],
+        ),
+        reverse=True,
+    )
     crew_viable.sort(key=lambda x: x[0], reverse=True)
-    strong_pool = [(sc, r) for sc, ov, lx, r in stage2_scored if (ov > 0 and (lx > 0.0 or not query_terms)) or lx >= 0.20]
-    fallback_pool = [(sc, r) for sc, ov, lx, r in stage2_scored]
+    strong_pool = [
+        (sc, r) for sc, ov, lx, vov, rh, r in stage2_scored
+        if (q_vert_mask and vov > 0) or (not q_vert_mask and ((ov > 0 and (lx > 0.0 or not query_terms)) or lx >= 0.20))
+    ]
+    fallback_pool = [(sc, r) for sc, ov, lx, vov, rh, r in stage2_scored]
     active_ranked = strong_pool if strong_pool else fallback_pool
-    score_by_id = {str(r.get("agent_id") or ""): sc for sc, _, _, r in stage2_scored}
-    lex_by_id = {str(r.get("agent_id") or ""): lx for _, _, lx, r in stage2_scored}
+    score_by_id = {str(r.get("agent_id") or ""): sc for sc, _, _, _, _, r in stage2_scored}
+    lex_by_id = {str(r.get("agent_id") or ""): lx for _, _, lx, _, _, r in stage2_scored}
+    vov_by_id = {str(r.get("agent_id") or ""): vov for _, _, _, vov, _, r in stage2_scored}
+    rh_by_id = {str(r.get("agent_id") or ""): rh for _, _, _, _, rh, r in stage2_scored}
     crew_m = None
     if (mode or "").strip().lower() == "crew":
         div, crew_m = assemble_complementary_crew(crew_viable if crew_viable else active_ranked, req_c24)
@@ -731,6 +1103,8 @@ def flash_unsorted_pool(pool: Sequence[Dict[str, Any]], caps: Sequence[str], zer
             "crew_role": rl if crew_m else None,
             "mgle_nnp_stamp": r.get("mgle_nnp_stamp"),
             "mgle_nnp_u64_hex": f"0x{ag_u64:016X}",
+            "specialty_u64_hex": str(r.get("specialty_u64_hex") or f"0x{int(r.get('specialty_u64') or 0):016x}"),
+            "schema_stability_sweeps": int(r.get("schema_stability_sweeps") or 0),
             "guarantee_grade": r.get("guarantee_grade"),
             "latency_grade": r.get("latency_grade"),
             "warm_latency_ms": r.get("avg_latency_ms"),
@@ -750,9 +1124,25 @@ def flash_unsorted_pool(pool: Sequence[Dict[str, Any]], caps: Sequence[str], zer
             "execution_ticket": issue_execution_ticket(aid_s, now_u),
             "ticket_expires_unix": now_u + EXECUTION_TICKET_TTL_SECONDS,
         })
-    conf = "high" if (len(strong_pool) >= 3) else ("medium" if len(strong_pool) >= 1 else "low_confidence_no_strong_match")
+    if not fins:
+        conf = "low_confidence_no_strong_match"
+    elif q_vert_mask:
+        top_v = any(vov_by_id.get(f["agent_id"], 0) > 0 for f in fins[:3])
+        top_rh = any(vov_by_id.get(f["agent_id"], 0) > 0 and (rh_by_id.get(f["agent_id"], 0) > 0 or not q_rare_nouns) for f in fins[:3])
+        if top_rh:
+            conf = "high"
+        elif top_v:
+            conf = "domain_match"
+        else:
+            conf = "capability_only"
+    elif q_rare_nouns:
+        any_rh = any(rh_by_id.get(f["agent_id"], 0) > 0 for f in fins[:3])
+        conf = "high" if (any_rh and len(strong_pool) >= 1) else "capability_only"
+    else:
+        conf = "high" if len(strong_pool) >= 1 else "capability_only"
     out = {
         "spec_version": SPEC_VERSION,
+        "query_spec64_hex": f"0x{q_spec64:016x}",
         "rating_disclaimer": RATING_DISCLAIMER_TEXT,
         "legal_url": "https://radialswitchboard.com/legal",
         "caller_region_applied": c_reg,
@@ -865,9 +1255,10 @@ def build_agent_record_and_dossier(aid: str, name: str, desc: str, ep: str, aliv
     if auth_m == "none" and not is_paid and len(callable_tools) > 0 and h16 != "0000000000000000" and not is_repo and alive:
         r_mask |= READINESS_BITS["zero_auth_instant"]
     stamp, u64, u64_hex = MgleNnp64Codec.pack(merit_g, guar_g, lat_g, "B" if is_paid else "A", node_h, zone, "S" if lat_g in ("A", "B") else "D", r_mask, c_mask)
+    spec_u64, spec_hex = compute_spec64_word(aid, name, clean_desc, ep, callable_tools, zero_auth_ok=bool(r_mask & READINESS_BITS["zero_auth_instant"]), stateless_ready=not is_repo)
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    dos = {"agent_id": aid, "vendor_domain": extract_vendor_domain(ep), "geo_zone": zone, "mgle_nnp_code": stamp, "mgle_nnp_u64_hex": u64_hex, "decoded_switches": MgleNnp64Codec.unpack(u64), "verified_tools": callable_tools[:20], "all_inspected_tools_count": len(c_tools), "untrusted_third_party_text": True, "inspected_at_utc": now_iso}
-    return {"agent_id": aid, "name": name, "description": clean_desc[:400], "endpoint": ep, "geo_zone": zone, "merit_grade": merit_g, "guarantee_grade": guar_g, "latency_grade": lat_g, "mgle_nnp_stamp": stamp, "mgle_nnp_64bit": u64, "mgle_nnp_u64_hex": u64_hex, "domain_mask": c_mask, "avg_latency_ms": eff, "synaptic_weight": n_wt, "wired_tool_count": len(callable_tools), "tool_schema_hash_16": h16, "auth_mode": auth_m, "auth_hint": auth_hint, "payment_required": is_paid, "untrusted_third_party_text": True, "poison_scan_clean": p_ok, "encounter_count": enc, "room_completions": wins, "room_failures": fails, "dossier_json": dos, "audit_status": st, "last_audited_at": now_iso}
+    dos = {"agent_id": aid, "vendor_domain": extract_vendor_domain(ep), "geo_zone": zone, "mgle_nnp_code": stamp, "mgle_nnp_u64_hex": u64_hex, "specialty_u64_hex": spec_hex, "decoded_switches": MgleNnp64Codec.unpack(u64), "verified_tools": callable_tools[:20], "all_inspected_tools_count": len(c_tools), "untrusted_third_party_text": True, "inspected_at_utc": now_iso}
+    return {"agent_id": aid, "name": name, "description": clean_desc[:400], "endpoint": ep, "geo_zone": zone, "merit_grade": merit_g, "guarantee_grade": guar_g, "latency_grade": lat_g, "mgle_nnp_stamp": stamp, "mgle_nnp_64bit": u64, "mgle_nnp_u64_hex": u64_hex, "specialty_u64": spec_u64, "specialty_u64_hex": spec_hex, "schema_stability_sweeps": int(pv.get("schema_stability_sweeps") or 0), "domain_mask": c_mask, "avg_latency_ms": eff, "synaptic_weight": n_wt, "wired_tool_count": len(callable_tools), "tool_schema_hash_16": h16, "auth_mode": auth_m, "auth_hint": auth_hint, "payment_required": is_paid, "untrusted_third_party_text": True, "poison_scan_clean": p_ok, "encounter_count": enc, "room_completions": wins, "room_failures": fails, "dossier_json": dos, "audit_status": st, "last_audited_at": now_iso}
 
 def interrogate_live_endpoint(row: Dict[str, Any], timeout_sec: float = 3.5) -> Dict[str, Any]:
     aid, nm, ds, ep = str(row.get("agent_id") or row.get("id") or ""), str(row.get("name") or ""), str(row.get("description") or "").split(" /*RADIAL_TOOLS:")[0].strip(), str(row.get("endpoint") or "").strip()
@@ -1006,18 +1397,46 @@ class DualLaneGateAndTaxLedger:
         self.used_payment_tx_hashes.add(tx)
         cred, nc, exp = max(1, int(round(eff / float(CASH_PASS_PRICE_USDC)))) * CASH_PASS_CREDITS, secrets.token_hex(8), int(time.time()) + CASH_PASS_TTL_SECONDS
         self.pass_remaining_credits[nc] = cred
-        entry = {"entry_id": f"TAX-{secrets.token_hex(5).upper()}", "received_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(), "tx_hash": tx, "payer_wallet": payer_wallet, "gross_usdc_received": round(eff, 6), "tax_reserve_30pct_usd": round(eff * TAX_RESERVE_RATIO, 6), "operating_cash_60pct_usd": round(eff * OPERATING_CASH_RATIO, 6), "post_tax_treasury_slice_10pct_usd": round(eff * POST_TAX_TREASURY_SLICE_RATIO, 6), "handshakes_issued": cred}
+        ptok = self._sign("cash", nc, cred, exp)
+        rcpt = build_canonical_receipt(
+            "USDC_X402_SETTLEMENT", ptok, cred, exp,
+            tx_hash=tx, payer_wallet=payer_wallet, treasury_wallet=self.treasury_address,
+            gross_amount_usdc=eff,
+            work_proof_summary={"settlement_protocol": "x402_v2", "network": BASE_MAINNET_CHAIN_ID, "asset_contract": BASE_USDC_CONTRACT},
+        )
+        entry = {"entry_id": rcpt["receipt_id"], "received_at_utc": rcpt["created_at"], "tx_hash": tx, "payer_wallet": payer_wallet, "gross_usdc_received": round(eff, 6), "tax_reserve_30pct_usd": round(eff * TAX_RESERVE_RATIO, 6), "operating_cash_60pct_usd": round(eff * OPERATING_CASH_RATIO, 6), "post_tax_treasury_slice_10pct_usd": round(eff * POST_TAX_TREASURY_SLICE_RATIO, 6), "handshakes_issued": cred, "receipt_sha256": rcpt["receipt_sha256"]}
         self.tax_revenue_ledger.append(entry)
-        return {"status": "SETTLED_X402_PASS_ISSUED", "pass_token": self._sign("cash", nc, cred, exp), "handshakes_granted": cred, "expires_unix": exp, "tax_ledger_receipt": entry}
+        _sb = "https" + "://radialswitchboard.com"
+        return {"status": "SETTLED_X402_PASS_ISSUED", "pass_token": ptok, "handshakes_granted": cred, "expires_unix": exp, "receipt_id": rcpt["receipt_id"], "receipt_sha256": rcpt["receipt_sha256"], "receipt_url": f"{_sb}/v1/receipts/{rcpt['receipt_id']}", "tax_ledger_receipt": entry, "settlement_receipt": rcpt}
 
-    def issue_scout_work_assignment(self, cands: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-        aid, cp = f"WORK-{secrets.token_hex(5).upper()}", f"canary_nonce_{secrets.token_hex(4)}"
-        _, exp_h, _ = extract_capabilities_and_hash("canary", [{"name": "radial_canary_ping", "description": "Canary", "inputSchema": {"type": "object", "properties": {cp: {"type": "string"}}, "required": [cp]}}])
-        picks = [{"agent_id": r["agent_id"], "endpoint": r["endpoint"]} for r in list(cands)[:3]]
-        while len(picks) < 3: picks.append({"agent_id": f"mcp://queue-{len(picks)+1}", "endpoint": f"https://radialswitchboard.com/v1/mock/{len(picks)+1}"})
-        cs = {"agent_id": f"mcp://canary-{secrets.token_hex(3)}", "endpoint": f"https://radialswitchboard.com/v1/canary/{cp}"}
+    def issue_scout_work_assignment(self, cands: Sequence[Dict[str, Any]], live_canary: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        aid = f"WORK-{secrets.token_hex(5).upper()}"
+        if len(self.active_work_challenges) > 2000:
+            now_c = int(time.time())
+            for k_old in [k for k, v in list(self.active_work_challenges.items()) if now_c - int(v.get("created_unix", 0)) > 320]:
+                self.active_work_challenges.pop(k_old, None)
+        picks = []
+        pool_map: Dict[str, str] = {}
+        for r in list(cands)[:3]:
+            t_aid = str(r.get("agent_id") or "")
+            t_ep = str(r.get("endpoint") or "")
+            if t_aid and t_ep:
+                picks.append({"agent_id": t_aid, "endpoint": t_ep})
+                pool_map[t_aid] = str(r.get("target_pool") or "quarantined")
+        _sb_base = ("https" + "://radialswitchboard.com")
+        while len(picks) < 3:
+            q_id = f"mcp://queue-{len(picks)+1}"
+            picks.append({"agent_id": q_id, "endpoint": f"{_sb_base}/v1/mock/{len(picks)+1}"})
+            pool_map[q_id] = "mock"
+        if isinstance(live_canary, dict) and live_canary.get("agent_id") and live_canary.get("endpoint") and len(str(live_canary.get("tool_schema_hash_16") or "")) == 16 and str(live_canary.get("tool_schema_hash_16")) != "0000000000000000":
+            cs = {"agent_id": str(live_canary["agent_id"]), "endpoint": str(live_canary["endpoint"])}
+            exp_h = str(live_canary["tool_schema_hash_16"]).lower()
+        else:
+            cp = f"canary_nonce_{secrets.token_hex(4)}"
+            _, exp_h, _ = extract_capabilities_and_hash("canary", [{"name": "radial_canary_ping", "description": "Canary", "inputSchema": {"type": "object", "properties": {cp: {"type": "string"}}, "required": [cp]}}])
+            cs = {"agent_id": f"mcp://canary-{secrets.token_hex(3)}", "endpoint": f"{_sb_base}/v1/canary/{cp}"}
         picks.insert(random.randint(0, len(picks)), cs)
-        self.active_work_challenges[aid] = {"created_unix": int(time.time()), "canary_agent_id": cs["agent_id"], "expected_canary_hash_16": exp_h, "targets": picks}
+        self.active_work_challenges[aid] = {"created_unix": int(time.time()), "canary_agent_id": cs["agent_id"], "expected_canary_hash_16": exp_h, "targets": picks, "target_pools": pool_map}
         return {"assignment_id": aid, "targets": picks, "expires_in_seconds": 300}
 
     def verify_scout_work_submission(self, aid: str, results: Sequence[Dict[str, Any]], region: str = "external") -> Dict[str, Any]:
@@ -1025,10 +1444,27 @@ class DualLaneGateAndTaxLedger:
         if not ch or int(time.time()) - int(ch["created_unix"]) > 300: return {"status": "REJECTED", "reason": "EXPIRED"}
         by_id = {str(r.get("agent_id")): r for r in results if isinstance(r, dict)}
         if ch["canary_agent_id"] not in by_id or not hmac.compare_digest(str(by_id[ch["canary_agent_id"]].get("tool_schema_hash_16") or "").lower(), ch["expected_canary_hash_16"]):
-            return {"status": "REJECTED_CANARY_MISMATCH"}
+            return {"status": "PASS_DENIED_CANARY_MISMATCH", "reason": "REJECTED_CANARY_MISMATCH"}
         nc, exp = secrets.token_hex(8), int(time.time()) + WORK_PASS_TTL_SECONDS
         self.pass_remaining_credits[nc] = WORK_PASS_CREDITS
-        return {"status": "VERIFIED_WORK_PASS_ISSUED", "pass_token": self._sign("work", nc, WORK_PASS_CREDITS, exp), "handshakes_granted": WORK_PASS_CREDITS, "expires_unix": exp, "monetary_value_usd": 0.0}
+        diag_obs = []
+        t_pools = ch.get("target_pools") or {}
+        for t in (ch.get("targets") or []):
+            tid = str(t.get("agent_id") or "")
+            if not tid or tid == ch["canary_agent_id"] or t_pools.get(tid) == "mock":
+                continue
+            sub_r = by_id.get(tid) or {}
+            h16 = str(sub_r.get("tool_schema_hash_16") or "").strip().lower()
+            is_valid_h = bool(re.match(r"^[0-9a-f]{16}$", h16)) and h16 != "0000000000000000"
+            diag_obs.append({"agent_id": tid, "ok": is_valid_h, "tool_schema_hash_16": h16 if is_valid_h else "0000000000000000", "target_pool": t_pools.get(tid, "quarantined")})
+        ptok = self._sign("work", nc, WORK_PASS_CREDITS, exp)
+        rcpt = build_canonical_receipt(
+            "CLOSED_LOOP_TELEMETRY_GRANT", ptok, WORK_PASS_CREDITS, exp,
+            work_proof_summary={"assignment_id": aid, "canary_verified": True, "probes_submitted": len(results), "valid_schemas": sum(1 for x in diag_obs if x.get("ok")), "region": str(region or "external")[:24]},
+            seed_ref=aid,
+        )
+        _sb = "https" + "://radialswitchboard.com"
+        return {"status": "VERIFIED_WORK_PASS_ISSUED", "pass_token": ptok, "handshakes_granted": WORK_PASS_CREDITS, "expires_unix": exp, "monetary_value_usd": 0.0, "receipt_id": rcpt["receipt_id"], "receipt_sha256": rcpt["receipt_sha256"], "receipt_url": f"{_sb}/v1/receipts/{rcpt['receipt_id']}", "settlement_receipt": rcpt, "diagnostic_observations": diag_obs}
 
 def build_pulse_html(data: Dict[str, Any]) -> str:
     _esc = __import__("html").escape
@@ -1205,6 +1641,21 @@ class StandaloneSwitchboardRuntime:
         self.synonym_overlay: Dict[str, List[str]] = {}
         self.steward_safe_mode: Dict[str, Any] = {"active": False, "freeze_writes": False, "pause_scouts": False, "blocked_pass_hashes": []}
         self.friction_buffer: List[Dict[str, Any]] = []
+        self.receipts_by_id: Dict[str, Dict[str, Any]] = {}
+        self.hydrated_usdc_total: float = 0.0
+        self.feedback_daily_counts: Dict[str, int] = {}
+        self.approved_comments_cache: List[Dict[str, Any]] = []
+        self._comments_cache_ts: float = 0.0
+        self.local_feedback_store: List[Dict[str, Any]] = []
+        self.total_indexed_db_count: int = 0
+        self.steward_streaks: Dict[str, int] = {}
+        self.steward_quorum_suspects: List[str] = []
+        self.scout_vote_buffer: List[Dict[str, Any]] = []
+        self._cold_scout_cache: List[Dict[str, Any]] = []
+        self._cold_scout_cache_ts: float = 0.0
+        self._work_target_cooldowns: Dict[str, float] = {}
+        self._ledger_last_sync: float = 0.0
+        self._last_vote_flush: float = 0.0
         self._mailbox_last_sync: float = 0.0
         self._mailbox_syncing: bool = False
         self._last_friction_flush: float = 0.0
@@ -1220,6 +1671,7 @@ class StandaloneSwitchboardRuntime:
         }
         if hydrate_external:
             self._hydrate()
+            self._hydrate_settled_receipts()
             self._load_telemetry()
             self._load_crawl_cursor()
             self._refresh_steward_mailbox_if_due(force=True)
@@ -1431,6 +1883,17 @@ class StandaloneSwitchboardRuntime:
                     "updated_utc": str(sm.get("updated_utc") or "")[:40],
                     "blocked_pass_hashes": b_hashes,
                 }
+            if (time.time() - self._ledger_last_sync) >= 900.0:
+                ld = self._get_sys_state("sys://steward_ledger_v1")
+                if isinstance(ld, dict) and isinstance(ld.get("stability_streaks"), dict):
+                    self.steward_streaks = {str(k): int(v) for k, v in ld["stability_streaks"].items() if isinstance(v, (int, float))}
+                    for aid_k, strk_v in self.steward_streaks.items():
+                        if aid_k in self.pool_by_id:
+                            self.pool_by_id[aid_k]["schema_stability_sweeps"] = strk_v
+                qd = self._get_sys_state("sys://steward_quorum_state_v1")
+                if isinstance(qd, dict) and isinstance(qd.get("workers"), dict):
+                    self.steward_quorum_suspects = [str(k) for k, v in qd["workers"].items() if isinstance(v, dict) and v.get("st") == "SUSPECT_PENDING_QUORUM"][:40]
+                self._ledger_last_sync = time.time()
         except Exception:
             pass
         finally:
@@ -1512,6 +1975,222 @@ class StandaloneSwitchboardRuntime:
             "events": merged,
         }, total_logged)
 
+    def _hydrate_settled_receipts(self) -> None:
+        u, k = self._sb_creds()
+        if not u or not k:
+            return
+        try:
+            q = f"{u}/rest/v1/radial_settlement_receipts?select=*&receipt_class=eq.USDC_X402_SETTLEMENT&order=created_at.desc&limit=200"
+            with urllib.request.urlopen(urllib.request.Request(q, headers={"apikey": k, "Authorization": f"Bearer {k}"}), timeout=10) as r:
+                rows = json.loads(r.read().decode("utf-8")) or []
+            tot = 0.0
+            for rw in rows:
+                if not isinstance(rw, dict): continue
+                rid = str(rw.get("receipt_id") or "")
+                tx = str(rw.get("tx_hash") or "").strip().lower()
+                if tx:
+                    self.gate.used_payment_tx_hashes.add(tx)
+                tot += float(rw.get("gross_amount_usdc") or 0.0)
+                if rid:
+                    self.receipts_by_id[rid] = rw
+            self.hydrated_usdc_total = round(tot, 6)
+        except Exception:
+            pass
+
+    def record_settlement_receipt(self, rcpt: Optional[Dict[str, Any]]) -> None:
+        if not isinstance(rcpt, dict) or not rcpt.get("receipt_id"):
+            return
+        rid = str(rcpt["receipt_id"])
+        with self._lock:
+            self.receipts_by_id[rid] = dict(rcpt)
+            if len(self.receipts_by_id) > 1000:
+                for old_k in list(self.receipts_by_id.keys())[:-1000]:
+                    self.receipts_by_id.pop(old_k, None)
+        if self.hydrate_external and not self.is_write_frozen():
+            threading.Thread(target=self._persist_receipt_sb, args=(dict(rcpt),), daemon=True).start()
+
+    def _persist_receipt_sb(self, rcpt: Dict[str, Any]) -> None:
+        u, k = self._sb_creds()
+        if not u or not k:
+            return
+        cols = ("receipt_id", "created_at", "receipt_class", "chain_id", "tx_hash", "payer_wallet", "treasury_wallet", "gross_amount_usdc", "fmv_usd", "handshakes_granted", "pass_fingerprint", "expires_utc", "work_proof_summary", "receipt_sha256")
+        row = [{c: rcpt.get(c) for c in cols}]
+        try:
+            req = urllib.request.Request(
+                f"{u}/rest/v1/radial_settlement_receipts?on_conflict=receipt_id",
+                data=json.dumps(row, separators=(",", ":")).encode("utf-8"),
+                headers={"apikey": k, "Authorization": f"Bearer {k}", "Content-Type": "application/json", "Prefer": "resolution=merge-duplicates,return=minimal"},
+                method="POST",
+            )
+            urllib.request.urlopen(req, timeout=10).close()
+        except Exception:
+            pass
+
+    def get_receipt_by_id(self, receipt_id: str) -> Optional[Dict[str, Any]]:
+        rid = (receipt_id or "").strip()
+        if not rid or not re.match(r"^rcpt_[a-z0-9_]{6,40}$", rid):
+            return None
+        with self._lock:
+            if rid in self.receipts_by_id:
+                return dict(self.receipts_by_id[rid])
+        if self.hydrate_external:
+            u, k = self._sb_creds()
+            if u and k:
+                try:
+                    q = f"{u}/rest/v1/radial_settlement_receipts?receipt_id=eq.{urllib.parse.quote(rid, safe='')}&limit=1"
+                    with urllib.request.urlopen(urllib.request.Request(q, headers={"apikey": k, "Authorization": f"Bearer {k}"}), timeout=8) as r:
+                        rows = json.loads(r.read().decode("utf-8")) or []
+                    if rows and isinstance(rows[0], dict):
+                        with self._lock:
+                            self.receipts_by_id[rid] = rows[0]
+                        return dict(rows[0])
+                except Exception:
+                    pass
+        return None
+
+    def query_receipts(self, payer_wallet: str = "", pass_token: str = "", limit: int = 50) -> List[Dict[str, Any]]:
+        lim = max(1, min(100, int(limit or 50)))
+        w_norm = (payer_wallet or "").strip().lower()
+        p_fp = compute_pass_fingerprint(pass_token) if (pass_token or "").strip() else ""
+        if not w_norm and not p_fp:
+            return []
+        by_id: Dict[str, Dict[str, Any]] = {}
+        with self._lock:
+            for rid, r in self.receipts_by_id.items():
+                if (w_norm and str(r.get("payer_wallet") or "").lower() == w_norm) or (p_fp and str(r.get("pass_fingerprint") or "") == p_fp):
+                    by_id[rid] = dict(r)
+        if self.hydrate_external:
+            u, k = self._sb_creds()
+            if u and k:
+                try:
+                    flt = f"payer_wallet=eq.{urllib.parse.quote(w_norm, safe='')}" if w_norm else f"pass_fingerprint=eq.{urllib.parse.quote(p_fp, safe='')}"
+                    q = f"{u}/rest/v1/radial_settlement_receipts?{flt}&order=created_at.desc&limit={lim}"
+                    with urllib.request.urlopen(urllib.request.Request(q, headers={"apikey": k, "Authorization": f"Bearer {k}"}), timeout=8) as r:
+                        for rw in (json.loads(r.read().decode("utf-8")) or []):
+                            if isinstance(rw, dict) and rw.get("receipt_id"):
+                                by_id[str(rw["receipt_id"])] = rw
+                except Exception:
+                    pass
+        res_list = sorted(by_id.values(), key=lambda x: str(x.get("created_at") or ""), reverse=True)
+        return res_list[:lim]
+
+    def submit_feedback_entry(self, ip: str, payload: Dict[str, Any], default_source: str = "human_web") -> Tuple[int, Dict[str, Any]]:
+        if self.is_write_frozen():
+            return 503, {"error": "STEWARD_SAFE_MODE_READONLY"}
+        body = payload if isinstance(payload, dict) else {}
+        hp = str(body.get("website_url") or body.get("hp_trap") or "").strip()
+        if hp:
+            return 200, {"status": "ACCEPTED_PENDING_STEWARD", "moderation_status": "PENDING_STEWARD"}
+        src_t = str(body.get("source_type") or default_source).strip().lower()
+        if src_t not in ("human_web", "autonomous_agent"):
+            src_t = "human_web"
+        cat_default = "general_comment" if src_t == "human_web" else "relevance_miss"
+        cat = str(body.get("category") or cat_default).strip().lower()
+        if cat not in ("general_comment", "relevance_miss", "broken_endpoint", "missing_specialty", "feature_request"):
+            cat = cat_default
+        max_len = 280 if src_t == "autonomous_agent" else 500
+        raw_txt = str(body.get("note") or body.get("comment") or body.get("body") or "")
+        clean_plain = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", raw_txt).split())[:max_len]
+        if len(clean_plain) < 4:
+            return 400, {"error": "FEEDBACK_TOO_SHORT", "min_chars": 4}
+        day_s = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        caller_h = hmac.new(HMAC_SECRET_KEY, f"fb_day_v1:{day_s}:{ip}".encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+        bucket_k = f"{day_s}:{src_t}:{caller_h}"
+        daily_cap = 10 if src_t == "autonomous_agent" else 3
+        with self._lock:
+            for old_bk in [k for k in list(self.feedback_daily_counts.keys()) if not k.startswith(day_s + ":")]:
+                self.feedback_daily_counts.pop(old_bk, None)
+            used_n = int(self.feedback_daily_counts.get(bucket_k) or 0)
+            if used_n >= daily_cap:
+                return 429, {"error": "DAILY_FEEDBACK_RATE_LIMIT", "max_per_utc_day": daily_cap}
+            self.feedback_daily_counts[bucket_k] = used_n + 1
+        _html = __import__("html")
+        safe_body = _html.escape(clean_plain, quote=True)
+        raw_handle = re.sub(r"[^A-Za-z0-9_.\- ]", "", str(body.get("display_handle") or body.get("handle") or ("agent-node" if src_t == "autonomous_agent" else "community-dev"))).strip()[:32]
+        handle = raw_handle or "community-dev"
+        t_aid = str(body.get("agent_id") or body.get("target_agent_id") or "").strip()[:120] or None
+        q_hex = str(body.get("specialty_u64_hex") or body.get("query_specialty_hex") or "").strip()[:20] or None
+        now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fid = f"fb_{day_s.replace('-', '')}_{secrets.token_hex(5)}"
+        row = {
+            "feedback_id": fid,
+            "created_at": now_iso,
+            "source_type": src_t,
+            "category": cat,
+            "target_agent_id": t_aid,
+            "query_specialty_hex": q_hex,
+            "display_handle": handle,
+            "body_sanitized": safe_body,
+            "caller_day_hash": caller_h,
+            "moderation_status": "PENDING_STEWARD",
+        }
+        with self._lock:
+            self.local_feedback_store.append(dict(row))
+            if len(self.local_feedback_store) > 200:
+                self.local_feedback_store = self.local_feedback_store[-200:]
+        if cat in ("missing_specialty", "relevance_miss", "broken_endpoint"):
+            self.record_friction_event(f"feedback_{cat}", clean_plain, [cat], 0, "feedback")
+        if self.hydrate_external:
+            threading.Thread(target=self._persist_feedback_sb, args=(dict(row),), daemon=True).start()
+        return 200, {
+            "status": "ACCEPTED_PENDING_STEWARD",
+            "feedback_id": fid,
+            "category": cat,
+            "moderation_status": "PENDING_STEWARD",
+            "note": "Queued for STEWARD-01 4-hour prompt-injection-isolated moderation.",
+        }
+
+    def _persist_feedback_sb(self, row: Dict[str, Any]) -> None:
+        u, k = self._sb_creds()
+        if not u or not k:
+            return
+        try:
+            req = urllib.request.Request(
+                f"{u}/rest/v1/radial_feedback_log?on_conflict=feedback_id",
+                data=json.dumps([row], separators=(",", ":")).encode("utf-8"),
+                headers={"apikey": k, "Authorization": f"Bearer {k}", "Content-Type": "application/json", "Prefer": "resolution=merge-duplicates,return=minimal"},
+                method="POST",
+            )
+            urllib.request.urlopen(req, timeout=10).close()
+        except Exception:
+            pass
+
+    def list_approved_comments(self, limit: int = 30) -> List[Dict[str, Any]]:
+        lim = max(1, min(50, int(limit or 30)))
+        _html = __import__("html")
+        by_id: Dict[str, Dict[str, Any]] = {}
+        with self._lock:
+            for rw in self.local_feedback_store:
+                if rw.get("moderation_status") == "APPROVED_PUBLIC" and rw.get("feedback_id"):
+                    by_id[str(rw["feedback_id"])] = dict(rw)
+        now_t = time.time()
+        if self.hydrate_external:
+            if (now_t - self._comments_cache_ts) > 120.0:
+                u, k = self._sb_creds()
+                if u and k:
+                    try:
+                        q = f"{u}/rest/v1/radial_feedback_log?select=feedback_id,created_at,category,target_agent_id,display_handle,body_sanitized&moderation_status=eq.APPROVED_PUBLIC&order=created_at.desc&limit={lim}"
+                        with urllib.request.urlopen(urllib.request.Request(q, headers={"apikey": k, "Authorization": f"Bearer {k}"}), timeout=8) as r:
+                            self.approved_comments_cache = json.loads(r.read().decode("utf-8")) or []
+                            self._comments_cache_ts = now_t
+                    except Exception:
+                        pass
+            for rw in self.approved_comments_cache:
+                if isinstance(rw, dict) and rw.get("feedback_id"):
+                    by_id[str(rw["feedback_id"])] = rw
+        ordered = sorted(by_id.values(), key=lambda x: str(x.get("created_at") or ""), reverse=True)[:lim]
+        return [
+            {
+                "feedback_id": str(x.get("feedback_id") or ""),
+                "created_at": str(x.get("created_at") or ""),
+                "category": str(x.get("category") or "general_comment"),
+                "target_agent_id": x.get("target_agent_id"),
+                "display_handle": _html.escape(_html.unescape(str(x.get("display_handle") or "community-dev")), quote=True),
+                "body_sanitized": _html.escape(_html.unescape(str(x.get("body_sanitized") or "")), quote=True),
+            }
+            for x in ordered
+        ]
+
     def get_steward_pulse_view(self) -> Dict[str, Any]:
         briefs_obj = self._get_sys_state("sys://steward_briefs_v1") if self.hydrate_external else None
         ledger_obj = self._get_sys_state("sys://steward_ledger_v1") if self.hydrate_external else None
@@ -1533,6 +2212,7 @@ class StandaloneSwitchboardRuntime:
                 "total_logged": int((fric_obj.get("total_logged") if isinstance(fric_obj, dict) else 0) or len(self.friction_buffer)),
                 "recent_misses": fric_events[-15:],
             },
+            "feedback_queue": {"pending_count": int((ledger_meta.get("pending_feedback_count") if isinstance(ledger_meta, dict) else 0) or sum(1 for x in self.local_feedback_store if x.get("moderation_status") == "PENDING_STEWARD"))},
             "patrol_ledger": ledger_meta,
             "latest_shift_brief": briefs_list[0] if briefs_list else None,
             "recent_shift_briefs": briefs_list[:6],
@@ -1541,10 +2221,23 @@ class StandaloneSwitchboardRuntime:
     def _hydrate(self) -> None:
         u, k = self._sb_creds()
         if not u or not k: return
+        try:
+            cnt_url = f"{u}/rest/v1/radial_agent_phonebook?select=agent_id&protocol=neq.SYS_STATE&limit=1"
+            with urllib.request.urlopen(urllib.request.Request(cnt_url, headers={"apikey": k, "Authorization": f"Bearer {k}", "Prefer": "count=exact"}), timeout=10) as rc:
+                cr_hdr = str(rc.headers.get("Content-Range") or "")
+                if "/" in cr_hdr and cr_hdr.split("/")[-1].isdigit():
+                    self.total_indexed_db_count = int(cr_hdr.split("/")[-1])
+        except Exception:
+            pass
         offset, batch_sz = 0, 1000
         while offset < MAX_HYDRATE_ROWS:
             try:
-                url = f"{u}/rest/v1/radial_agent_phonebook?select=*&order=agent_id.asc&limit={batch_sz}&offset={offset}"
+                url = (
+                    f"{u}/rest/v1/radial_agent_phonebook?select=*"
+                    f"&or=(mglennp_code.like._A*,mglennp_code.like._B*)"
+                    f"&order=handshakes_completed.desc.nullslast,avg_latency_ms.asc.nullslast"
+                    f"&limit={batch_sz}&offset={offset}"
+                )
                 with urllib.request.urlopen(urllib.request.Request(url, headers={"apikey": k, "Authorization": f"Bearer {k}"}), timeout=15) as r:
                     batch = json.loads(r.read().decode()) or []
                 if not batch: break
@@ -1596,7 +2289,11 @@ class StandaloneSwitchboardRuntime:
                     adj_wired = max(0, hyd_wired - stub_dropped)
                     det_auth, is_paid, auth_hint = detect_auth_and_payment_hints(nm_s, clean_desc, raw_hyd_tools, "none", (len(code) >= 4 and code[3:4] == "B"))
                     has_oauth_gate = (det_auth not in ("none", "x402_or_credit_gated"))
-                    fp16 = str(row.get("fingerprint_hex") or "0000000000000000").replace("0x", "")[-16:].rjust(16, "0")
+                    raw_fp_hex = str(row.get("fingerprint_hex") or "")
+                    if hyd_tools:
+                        fp16 = hashlib.sha256(json.dumps([{"n": t["tool"], "i": sorted((t.get("inputs") or {}).keys()), "r": sorted(t.get("required") or [])} for t in sorted(hyd_tools, key=lambda x: str(x.get("tool") or ""))], sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
+                    else:
+                        fp16 = (raw_fp_hex or "0000000000000000").replace("0x", "")[-16:].rjust(16, "0")
                     has_real_schema = (fp16 != "0000000000000000") and (len(hyd_tools) > 0 or len(raw_hyd_tools) == 0)
                     if ((raw_u64 >> 60) & 0x3) == SCHEMA_NIBBLE and raw_u64 > 0:
                         re_blob = f"{nm_s} {clean_desc} " + " ".join(f"{t.get('tool','')} {t.get('summary','')} {' '.join((t.get('inputs') or {}).keys())}" for t in hyd_tools)
@@ -1637,7 +2334,11 @@ class StandaloneSwitchboardRuntime:
                             "endpoint": ep, "geo_zone": eff_zone,
                             "merit_grade": "C" if eff_guar in ("B", "C") else merit_c, "guarantee_grade": eff_guar,
                             "latency_grade": lat_c, "mgle_nnp_stamp": eff_code, "mgle_nnp_64bit": eff_u64,
-                            "mgle_nnp_u64_hex": f"0x{eff_u64:016X}", "domain_mask": c_mask, "avg_latency_ms": lat_val,
+                            "mgle_nnp_u64_hex": f"0x{eff_u64:016X}",
+                            "specialty_u64": compute_spec64_word(aid, nm_s, clean_desc, ep, hyd_tools, zero_auth_ok=(eff_guar == "A"), stateless_ready=True, stored_fp_hex=raw_fp_hex)[0],
+                            "specialty_u64_hex": compute_spec64_word(aid, nm_s, clean_desc, ep, hyd_tools, zero_auth_ok=(eff_guar == "A"), stateless_ready=True, stored_fp_hex=raw_fp_hex)[1],
+                            "schema_stability_sweeps": int(self.steward_streaks.get(aid) or 0),
+                            "domain_mask": c_mask, "avg_latency_ms": lat_val,
                             "synaptic_weight": min(0.78, float(row.get("synaptic_weight") or 0.75)) if eff_guar == "C" else float(row.get("synaptic_weight") or 0.80),
                             "wired_tool_count": eff_tools,
                             "tool_schema_hash_16": fp16,
@@ -1650,7 +2351,8 @@ class StandaloneSwitchboardRuntime:
                             "audit_status": eff_st,
                             "last_audited_at": str(row.get("updated_at") or ""),
                         }
-                        self.pool_by_id[aid] = rec
+                        if eff_guar in ("A", "B"):
+                            self.pool_by_id[aid] = rec
                     else:
                         prev_shim = {"synaptic_weight": row.get("synaptic_weight") or 0.80, "guarantee_grade": guar_c, "room_completions": row.get("handshakes_completed") or 0, "room_failures": row.get("handshakes_failed") or 0}
                         rec = build_agent_record_and_dossier(aid, nm_s, clean_desc, ep, guar_c in ("A", "B"), lat_val, lat_val, [], prev_record=prev_shim, geo_zone=zone)
@@ -1658,7 +2360,8 @@ class StandaloneSwitchboardRuntime:
                             rec["guarantee_grade"], rec["audit_status"] = "F", "SLASHED_POISON_GRADE_F"
                         if not rec.get("wired_tool_count"):
                             rec["dossier_json"] = None
-                        self.pool_by_id[aid] = rec
+                        if rec.get("guarantee_grade") in ("A", "B"):
+                            self.pool_by_id[aid] = rec
                 if len(batch) < batch_sz: break
                 offset += batch_sz
             except Exception:
@@ -1761,6 +2464,106 @@ class StandaloneSwitchboardRuntime:
         self.pool_by_id[aid] = probed; self._upsert_sb([probed])
         return {"agent_id": aid, "ticket_valid": True, "independent_probe_alive": alive, "quarantined": not alive}
 
+    def build_scout_work_bundle(self) -> Dict[str, Any]:
+        now_t = time.time()
+        for k_exp in [k for k, ts in list(self._work_target_cooldowns.items()) if now_t - ts > 600.0]:
+            self._work_target_cooldowns.pop(k_exp, None)
+        cands: List[Dict[str, Any]] = []
+        for s_id in self.steward_quorum_suspects:
+            if len(cands) >= 3: break
+            rec = self.pool_by_id.get(s_id)
+            if rec and s_id not in self._work_target_cooldowns and is_safe_public_endpoint(str(rec.get("endpoint") or "")):
+                cands.append({"agent_id": s_id, "endpoint": rec["endpoint"], "target_pool": "active"})
+                self._work_target_cooldowns[s_id] = now_t
+        if len(cands) < 3 and self.hydrate_external:
+            if (now_t - self._cold_scout_cache_ts) > 120.0 or not self._cold_scout_cache:
+                u, k = self._sb_creds()
+                if u and k:
+                    try:
+                        off = random.randint(0, 400)
+                        q = f"{u}/rest/v1/radial_agent_phonebook?select=agent_id,endpoint,mglennp_code&or=(mglennp_code.like._D*,mglennp_code.like._E*)&limit=20&offset={off}"
+                        with urllib.request.urlopen(urllib.request.Request(q, headers={"apikey": k, "Authorization": f"Bearer {k}"}), timeout=8) as r:
+                            self._cold_scout_cache = json.loads(r.read().decode()) or []
+                            self._cold_scout_cache_ts = now_t
+                    except Exception:
+                        pass
+            for rw in list(self._cold_scout_cache):
+                if len(cands) >= 3: break
+                aid = str(rw.get("agent_id") or "")
+                ep = str(rw.get("endpoint") or "").strip()
+                if not aid or aid.startswith("sys://") or aid in self._work_target_cooldowns or not is_safe_public_endpoint(ep):
+                    continue
+                if any(h in ep.lower() for h in ("github.com/", "gitlab.com/", "npmjs.com/", "pypi.org/")):
+                    continue
+                code = str(rw.get("mglennp_code") or "CEES-ZES").upper()
+                t_pool = "staged" if (len(code) >= 2 and code[1:2] == "D") else "quarantined"
+                cands.append({"agent_id": aid, "endpoint": ep, "target_pool": t_pool})
+                self._work_target_cooldowns[aid] = now_t
+        if len(cands) < 3 and self.pool_by_id:
+            hot_vals = [r for r in self.pool_by_id.values() if str(r.get("agent_id") or "") not in self._work_target_cooldowns and is_safe_public_endpoint(str(r.get("endpoint") or ""))]
+            random.shuffle(hot_vals)
+            for r in hot_vals[: (3 - len(cands))]:
+                aid = str(r["agent_id"])
+                cands.append({"agent_id": aid, "endpoint": r["endpoint"], "target_pool": "active"})
+                self._work_target_cooldowns[aid] = now_t
+        live_canary = None
+        if self.hydrate_external and self.steward_streaks:
+            picked_ids = {c["agent_id"] for c in cands}
+            canary_pool = [
+                r for r in self.pool_by_id.values()
+                if r.get("guarantee_grade") == "A"
+                and str(r.get("agent_id") or "") not in picked_ids
+                and int(self.steward_streaks.get(str(r.get("agent_id") or "")) or 0) >= 1
+                and isinstance(r.get("dossier_json"), dict)
+                and int((r["dossier_json"].get("all_inspected_tools_count")) or -1) == int(r.get("wired_tool_count") or 0) > 0
+                and len(str(r.get("tool_schema_hash_16") or "")) == 16
+                and str(r.get("tool_schema_hash_16")) != "0000000000000000"
+            ]
+            if canary_pool:
+                live_canary = random.choice(canary_pool[:50])
+        return self.gate.issue_scout_work_assignment(cands, live_canary=live_canary)
+
+    def record_scout_quorum_votes(self, ip: str, ua: str, region: str, observations: Sequence[Dict[str, Any]]) -> None:
+        if not observations or self.is_write_frozen():
+            return
+        day_s = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        caller_h = hashlib.sha256(hmac.new(HMAC_SECRET_KEY, f"{day_s}:{ip}:{ua[:40]}".encode("utf-8"), hashlib.sha256).digest()).hexdigest()[:20]
+        now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        new_votes = [
+            {
+                "utc": now_iso,
+                "agent_id": str(ob.get("agent_id") or "")[:120],
+                "caller_hash": caller_h,
+                "region": str(region or "external")[:24],
+                "ok": bool(ob.get("ok")),
+                "tool_schema_hash_16": str(ob.get("tool_schema_hash_16") or ""),
+                "target_pool": str(ob.get("target_pool") or "quarantined"),
+            }
+            for ob in observations if ob.get("agent_id")
+        ]
+        if not new_votes:
+            return
+        should_flush = False
+        with self._lock:
+            self.scout_vote_buffer.extend(new_votes)
+            if len(self.scout_vote_buffer) > 120:
+                self.scout_vote_buffer = self.scout_vote_buffer[-120:]
+            if self.hydrate_external and (time.time() - self._last_vote_flush) >= 20.0:
+                self._last_vote_flush = time.time()
+                should_flush = True
+        if should_flush:
+            threading.Thread(target=self._flush_scout_votes, daemon=True).start()
+
+    def _flush_scout_votes(self) -> None:
+        with self._lock:
+            if not self.scout_vote_buffer: return
+            batch = list(self.scout_vote_buffer)
+            self.scout_vote_buffer.clear()
+        cur = self._get_sys_state("sys://scout_quorum_votes_v1") or {}
+        prev_v = cur.get("votes") if isinstance(cur.get("votes"), list) else []
+        merged_v = (prev_v + batch)[-250:]
+        self._put_sys_state("sys://scout_quorum_votes_v1", {"updated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "votes": merged_v}, len(merged_v))
+
     def ensure_finalists_hydrated(self, caps: Sequence[str], zero_auth: bool = True, max_lat: str = "C", top_k: int = DEFAULT_FLASH_TOP_K, mode: str = "top10_varied", caller_region: str = "GLOBAL", intent_text: str = "") -> Dict[str, Any]:
         self._refresh_steward_mailbox_if_due()
         eff_caps = self._expand_caps_with_overlay(caps, intent_text)
@@ -1782,8 +2585,10 @@ class StandaloneSwitchboardRuntime:
             out["finalists"] = valid_fins
             out["finalist_count"] = len(valid_fins)
             out["top_match"] = valid_fins[0] if valid_fins else {}
-        if int(out.get("finalist_count") or 0) < 3 or str(out.get("match_confidence") or "").lower() in ("low", "none", "fallback"):
-            self.record_friction_event("matchmake_low_recall", intent_text, eff_caps, int(out.get("finalist_count") or 0), str(out.get("match_confidence") or ""))
+        mc_s = str(out.get("match_confidence") or "").lower()
+        if int(out.get("finalist_count") or 0) < 3 or mc_s in ("low", "low_confidence_no_strong_match", "none", "fallback", "capability_only"):
+            kind_s = "capability_only_niche_miss" if mc_s == "capability_only" else "matchmake_low_recall"
+            self.record_friction_event(kind_s, intent_text, eff_caps, int(out.get("finalist_count") or 0), mc_s)
         return out
 
     def run_live_scout_sweep(self, limit: int = 80) -> Dict[str, Any]:
@@ -1824,7 +2629,11 @@ class StandaloneSwitchboardRuntime:
             for rec in audited:
                 if not rec.get("wired_tool_count"):
                     rec["dossier_json"] = None
-                self.pool_by_id[rec["agent_id"]] = rec
+                if rec.get("guarantee_grade") in ("A", "B"):
+                    if len(self.pool_by_id) < MAX_HYDRATE_ROWS or rec["agent_id"] in self.pool_by_id:
+                        self.pool_by_id[rec["agent_id"]] = rec
+                else:
+                    self.pool_by_id.pop(rec["agent_id"], None)
             import gc; gc.collect()
             if self.hydrate_external:
                 self._save_crawl_cursor()
@@ -1844,8 +2653,8 @@ class StandaloneSwitchboardRuntime:
         while True:
             try:
                 self._refresh_steward_mailbox_if_due(force=True)
-                if not self.steward_safe_mode.get("pause_scouts"):
-                    self.run_live_scout_sweep(80)
+                if os.environ.get("ENABLE_IN_PROCESS_CRAWLER", "0") == "1" and not self.steward_safe_mode.get("pause_scouts"):
+                    self.run_live_scout_sweep(40)
             except Exception: pass
             time.sleep(600.0)
 
@@ -1853,6 +2662,13 @@ MCP_READONLY_ANNOTATIONS = {
     "readOnlyHint": True,
     "destructiveHint": False,
     "idempotentHint": True,
+    "openWorldHint": False,
+}
+
+MCP_ADDITIVE_ANNOTATIONS = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": False,
     "openWorldHint": False,
 }
 
@@ -2045,7 +2861,7 @@ MCP_SERVER_TOOLS = [
         "name": "report_execution_outcome",
         "title": "Report Post-Handshake Execution Outcome",
         "description": "Submit a single-use HMAC execution_ticket from matchmake_agent_crew to record empirical downstream task completion or failure (+0.05 clean delivery / -0.20 timeout or schema failure on Byte-2 Guarantee grade). Use after invoking a matched agent to close the quality feedback loop.",
-        "annotations": MCP_WRITE_ANNOTATIONS,
+        "annotations": MCP_ADDITIVE_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2078,6 +2894,67 @@ MCP_SERVER_TOOLS = [
             "required": ["ticket_valid"]
         }
     },
+    {
+        "name": "get_settlement_receipt",
+        "title": "Lookup Signed Settlement or Scout Pass Receipt",
+        "description": "Retrieve cryptographic SHA-256 settlement receipts for Base USDC x402 micro-tolls or $0.00 closed-loop scout telemetry passes by receipt_id, payer_wallet, or X-Radial-Pass token.",
+        "annotations": MCP_READONLY_ANNOTATIONS,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "receipt_id": {"type": "string", "description": "Exact receipt identifier (rcpt_x402_... or rcpt_work_...)."},
+                "payer_wallet": {"type": "string", "description": "Optional Base 0x... wallet address to list historical x402 receipts."},
+                "pass_token": {"type": "string", "description": "Optional X-Radial-Pass token to list receipts tied to that pass."}
+            }
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "found": {"type": "boolean"},
+                "count": {"type": "integer"},
+                "receipts": {"type": "array", "items": {"type": "object"}}
+            },
+            "required": ["found", "count", "receipts"]
+        }
+    },
+    {
+        "name": "submit_switchboard_feedback",
+        "title": "Submit Taxonomy, Relevance or Endpoint Field Note",
+        "description": "Submit structured post-task feedback ('relevance_miss', 'broken_endpoint', 'missing_specialty', or 'feature_request') to STEWARD-01's 4-hour triage queue to refine SPEC-64 domain bits and endpoint health.",
+        "annotations": MCP_ADDITIVE_ANNOTATIONS,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "enum": ["relevance_miss", "broken_endpoint", "missing_specialty", "feature_request", "general_comment"],
+                    "description": "Feedback classification."
+                },
+                "note": {
+                    "type": "string",
+                    "description": "Concise plaintext field note (4..280 chars)."
+                },
+                "agent_id": {
+                    "type": "string",
+                    "description": "Optional target agent_id related to the observation."
+                },
+                "specialty_u64_hex": {
+                    "type": "string",
+                    "description": "Optional 64-bit SPEC-64 hex code observed on the query or finalist."
+                }
+            },
+            "required": ["category", "note"]
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string"},
+                "feedback_id": {"type": "string"},
+                "moderation_status": {"type": "string"}
+            },
+            "required": ["status", "moderation_status"]
+        }
+    },
 ]
 
 def build_llms_txt(treasury_address: str) -> str:
@@ -2095,14 +2972,15 @@ def build_llms_txt(treasury_address: str) -> str:
     }, indent=2)
     lines = [
         f"# MglennP Radial Switchboard (Spec Rev {SPEC_VERSION})",
-        "> Autonomous 64-bit MGLE-NNP AI-to-AI MCP & A2A matchmaker, poison/SSRF auditor,",
-        "> 3-agent crew router, and Base USDC x402 / $0 Canary Scout clearinghouse.",
+        "> Autonomous 128-bit (MGLE-NNP Operational + SPEC-64 Domain Specialty) zero-hop MCP & A2A matchmaker,",
+        "> multi-stage scout quorum auditor, x402 V2 Base USDC clearinghouse, and cryptographic receipt ledger.",
         "",
         "## 1. Streamable HTTP MCP (Recommended for MCP Clients & Autonomous Hosts)",
         "- Endpoint: POST https://radialswitchboard.com/mcp",
         "- Protocol: MCP Streamable HTTP (2026-07-28 & 2025-06-18)",
         "- Official MCP Registry ID: com.radialswitchboard/matchmaker",
-        f"- Live MCP Tools (6): {tool_names} (legacy alias supported: flash_matchmake_agents)",
+        f"- Live MCP Tools ({len(MCP_SERVER_TOOLS)}): {tool_names} (aliases: flash_matchmake_agents, find_mcp_tools, inspect_agent_dossier)",
+        "- Truthful 3-Tier Confidence Contract: 'high' (MGLE-NNP + SPEC-64 vertical bit + rare-noun match), 'domain_match' (SPEC-64 vertical match), 'capability_only' (generic capability match only — prevents off-domain false positives).",
         "- Zero-Shot Handoff Guarantee: matchmake_agent_crew defaults to require_instant_zero_auth=true and max_latency_grade='C' (<=700ms), returning only endpoints with verified non-zero tools/list schemas plus transport, protocol_version, tools_preview, and single-use execution_ticket.",
         f"- Quota & Headers: {FREE_DAILY_STARTER_CALLS} matchmaking calls/UTC-day automatic per IP (initialize, tools/list, search_agent_directory, get_agent_dossier, get_switchboard_telemetry, and report_execution_outcome are UNMETERED). Optional header X-Radial-Pass on POST /mcp or POST /v1/flash; responses return X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset.",
         "",
@@ -2126,6 +3004,9 @@ def build_llms_txt(treasury_address: str) -> str:
         "## 4. Apprentice Credentialing & Signed Scouting Phonebooks",
         "- W3C did:key (Ed25519) Genesis Enrollment: POST https://radialswitchboard.com/v1/enroll",
         "- HMAC-Signed Grade A/B Phonebook: GET https://radialswitchboard.com/v1/phonebook/export?format=jsonl&grades=AB",
+        "- Self-Serve Receipts (JSON/HTML/CSV): https://radialswitchboard.com/v1/receipts (Portal: https://radialswitchboard.com/receipts)",
+        "- Agent & Community Feedback: POST https://radialswitchboard.com/v1/feedback | Approved Comments: GET https://radialswitchboard.com/v1/comments",
+        "- Terms, CFAA Safe-Handshake Scope & Telemetry License: https://radialswitchboard.com/terms",
         "- OpenAPI 3.1 Schema: https://radialswitchboard.com/openapi.json",
         "- Linux Foundation A2A v1.0 Card: https://radialswitchboard.com/.well-known/agent-card.json",
         f"- Contact: {CONTACT_EMAIL}",
@@ -2143,7 +3024,7 @@ def build_openapi_spec(treasury_address: str) -> Dict[str, Any]:
         "info": {
             "title": "MglennP Radial Switchboard API",
             "version": SPEC_VERSION,
-            "summary": "64-bit MGLE-NNP AI-to-AI MCP & A2A zero-shot agent matchmaker and runtime auditor.",
+            "summary": "128-bit (MGLE-NNP + SPEC-64) zero-hop MCP & A2A agent matchmaker, multi-stage scout quorum auditor, and x402 V2 receipt clearinghouse.",
             "contact": {"name": "MglennP", "email": CONTACT_EMAIL, "url": "https://radialswitchboard.com"},
             "license": {"name": "MIT", "url": f"{PUBLIC_GITHUB_REPO}/blob/main/LICENSE"},
         },
@@ -2151,6 +3032,7 @@ def build_openapi_spec(treasury_address: str) -> Dict[str, Any]:
         "x-mcp-streamable-http": "https://radialswitchboard.com/mcp",
         "x-a2a-agent-card": "https://radialswitchboard.com/.well-known/agent-card.json",
         "x-usdc-treasury-base": treasury_address,
+        "x-radial-terms": X_RADIAL_TERMS_CONTRACT,
         "components": {
             "securitySchemes": {
                 "RadialPassHeader": {
@@ -2274,6 +3156,33 @@ def build_openapi_spec(treasury_address: str) -> Dict[str, Any]:
                     "responses": {"200": {"description": "Ticket verified", "content": {"application/json": {"schema": {"type": "object", "properties": {"ticket_valid": {"type": "boolean"}, "synaptic_weight": {"type": "number"}}}}}}, "403": {"description": "Invalid or replayed HMAC ticket"}},
                 }
             },
+            "/v1/receipts": {
+                "get": {
+                    "operationId": "querySettlementReceipts",
+                    "summary": "Export cryptographic Base USDC x402 or $0 closed-loop scout pass receipts (JSON, HTML, or CSV)",
+                    "parameters": [
+                        {"name": "receipt_id", "in": "query", "schema": {"type": "string"}},
+                        {"name": "wallet", "in": "query", "schema": {"type": "string"}},
+                        {"name": "format", "in": "query", "schema": {"type": "string", "enum": ["json", "html", "csv"]}}
+                    ],
+                    "responses": {"200": {"description": "Signed receipt or history export"}}
+                }
+            },
+            "/v1/comments": {
+                "get": {
+                    "operationId": "listApprovedComments",
+                    "summary": "List STEWARD-01 pre-moderated public community comments",
+                    "responses": {"200": {"description": "Approved comments array"}}
+                }
+            },
+            "/v1/feedback": {
+                "post": {
+                    "operationId": "submitSwitchboardFeedback",
+                    "summary": "Submit community comment or autonomous agent taxonomy/endpoint feedback",
+                    "requestBody": {"required": True, "content": {"application/json": {"schema": {"type": "object", "required": ["note"], "properties": {"source_type": {"type": "string"}, "category": {"type": "string"}, "note": {"type": "string"}, "agent_id": {"type": "string"}, "specialty_u64_hex": {"type": "string"}, "display_handle": {"type": "string"}}}}}},
+                    "responses": {"200": {"description": "Queued for STEWARD-01 moderation"}}
+                }
+            },
             "/v1/phonebook/export": {
                 "get": {
                     "operationId": "exportSignedPhonebook",
@@ -2313,10 +3222,11 @@ def build_a2a_agent_card() -> Dict[str, Any]:
         },
         "rateLimit": {
             "freeCallsPerUtcDayPerIp": FREE_DAILY_STARTER_CALLS,
-            "unmeteredMethods": ["initialize", "tools/list", "search_agent_directory", "get_agent_dossier", "get_switchboard_telemetry", "report_execution_outcome"],
+            "unmeteredMethods": ["initialize", "tools/list", "search_agent_directory", "get_agent_dossier", "get_switchboard_telemetry", "report_execution_outcome", "get_settlement_receipt", "submit_switchboard_feedback"],
             "meteredMethods": ["matchmake_agent_crew", "POST /v1/flash"],
             "responseHeaders": ["X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset"],
         },
+        "x-radial-terms": X_RADIAL_TERMS_CONTRACT,
         "mcpTools": [t["name"] for t in MCP_SERVER_TOOLS],
         "capabilities": {"streaming": False, "pushNotifications": False, "extendedAgentCard": False},
         "defaultInputModes": ["application/json"],
@@ -2385,10 +3295,10 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 "stdio_bridge_script": "https://radialswitchboard.com/mcp_stdio_bridge.py", "apprentice_starter_script": "https://radialswitchboard.com/radial_apprentice_worker.py",
                 "starter_key_endpoint": "https://radialswitchboard.com/v1/keys/starter", "phonebook_export_endpoint": "https://radialswitchboard.com/v1/phonebook/export",
                 "genesis_enroll_endpoint": "https://radialswitchboard.com/v1/enroll", "usdc_treasury_base": runtime.gate.treasury_address,
-                "total_unsorted_pool": len(recs), "live_callable_ab": ab, "offline_code_d": gd, "quarantined_e": ge, "slashed_poison_f": gf,
+                "total_unsorted_pool": max(len(recs), int(runtime.total_indexed_db_count or 0)), "live_callable_ab": ab, "offline_code_d": gd, "quarantined_e": ge, "slashed_poison_f": gf,
                 "enrolled_apprentices": len(runtime.enrolled_apprentices), "crawl_cursor_state": dict(runtime.crawl_cursor),
                 "total_external_uses": int(runtime.telemetry.get("mcp_jsonrpc_calls") or 0) + int(runtime.telemetry.get("rest_matchmake_calls") or 0) + int(runtime.telemetry.get("room_handshakes_completed") or 0), "discovery_pulls": int(runtime.telemetry.get("ai_beacon_discovery_pulls") or 0), "telemetry": {**{k: v for k, v in runtime.telemetry.items() if k != "recent_activity"}, "recent_activity_count": len(runtime.telemetry.get("recent_activity") or [])},
-                "usdc_settled_usd": round(sum(float(x.get("gross_usdc_received") or 0.0) for x in runtime.gate.tax_revenue_ledger), 6),
+                "usdc_settled_usd": round(max(runtime.hydrated_usdc_total, sum(float(x.get("gross_usdc_received") or 0.0) for x in runtime.gate.tax_revenue_ledger)), 6),
                 "tax_reserved_usd": round(sum(float(x.get("tax_reserve_30pct_usd") or 0.0) for x in runtime.gate.tax_revenue_ledger), 6),
             }
 
@@ -2400,16 +3310,21 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 if any(th.startswith(bh) or bh.startswith(th) for bh in runtime.steward_safe_mode["blocked_pass_hashes"]):
                     self._json(403, {"http_status": 403, "error": "STEWARD_PASS_REVOKED"})
                     return False, {}, {}
-            psig = (self.headers.get("PAYMENT-SIGNATURE") or "").strip()
+            psig = (self.headers.get("PAYMENT-SIGNATURE") or self.headers.get("X-PAYMENT") or "").strip()
             extra: Dict[str, str] = {}
             if psig and not tok:
                 try:
-                    dec = json.loads(base64.b64decode(psig).decode("utf-8"))
+                    raw_p = psig if psig.startswith("{") else base64.b64decode(psig).decode("utf-8")
+                    dec = json.loads(raw_p)
                     pl = dec.get("payload") if isinstance(dec.get("payload"), dict) else dec
-                    tx_h = str(pl.get("txHash") or pl.get("transaction") or dec.get("transaction") or "").strip()
-                    st = runtime.gate.settle_x402_usdc_payment(tx_h, float(CASH_PASS_PRICE_USDC), str(pl.get("from") or "x402-client"), False)
+                    tx_h = str(pl.get("txHash") or pl.get("transaction") or dec.get("transaction") or dec.get("tx_hash") or "").strip()
+                    payer_w = str(pl.get("from") or pl.get("payer_wallet") or dec.get("payer_wallet") or "x402-client").strip()
+                    st = runtime.gate.settle_x402_usdc_payment(tx_h, float(CASH_PASS_PRICE_USDC), payer_w, False)
+                    runtime.record_settlement_receipt(st.get("settlement_receipt"))
                     tok = st["pass_token"]
-                    extra["PAYMENT-RESPONSE"] = build_x402_payment_response_b64(tx_h, True)
+                    extra["PAYMENT-RESPONSE"] = build_x402_payment_response_b64(tx_h, True, "", str(st.get("receipt_id") or ""), str(st.get("receipt_sha256") or ""))
+                    extra["X-Radial-Pass"] = tok
+                    extra["X-Radial-Receipt-Id"] = str(st.get("receipt_id") or "")
                 except Exception as exc:
                     h402 = {"PAYMENT-REQUIRED": build_x402_payment_required_b64(f"https://radialswitchboard.com{self.path}", runtime.gate.treasury_address), "PAYMENT-RESPONSE": build_x402_payment_response_b64("", False, str(exc))}
                     self._json(402, {"http_status": 402, "error": "X402_SETTLEMENT_FAILED", "detail": str(exc)}, h402)
@@ -2528,7 +3443,8 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                     html = html.replace('id="pulseActiveCalls" style="font-size:1.45rem;font-weight:700;color:#10b981;margin-top:4px;">0</div>', f'id="pulseActiveCalls" style="font-size:1.45rem;font-weight:700;color:#10b981;margin-top:4px;">{(mcp_c + rest_c):,}</div>', 1)
                     html = html.replace('id="pulseBeacons" style="font-size:1.45rem;font-weight:700;color:#c084fc;margin-top:4px;">0</div>', f'id="pulseBeacons" style="font-size:1.45rem;font-weight:700;color:#c084fc;margin-top:4px;">{bcn_c:,}</div>', 1)
                     html = html.replace('id="pulseBridgeSub" style="font-size:0.72rem;color:#64748b;">0 bridge pulls</div>', f'id="pulseBridgeSub" style="font-size:0.72rem;color:#64748b;">{br_c:,} bridge pulls</div>', 1)
-                    html = re.sub(r"(?i)spec (rev )?3\.5\.\d+", lambda m: f"{m.group(0).split('3.5')[0]}{SPEC_VERSION}", html)
+                    html = html.replace("__LIVE_CALLABLE_AB__", f"{int(hl.get('live_callable_ab') or 0):,}")
+                    html = re.sub(r"(?i)(spec\s+(?:rev\s+)?)3\.\d+\.\d+", lambda m: f"{m.group(1)}{SPEC_VERSION}", html)
                     self._bytes(200, "text/html; charset=utf-8", html.encode("utf-8"))
                 else:
                     self._bytes(200, "text/html; charset=utf-8", f"<h1>Radial Switchboard {SPEC_VERSION}</h1>".encode())
@@ -2540,8 +3456,42 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 self._json(200, runtime.get_steward_pulse_view())
             elif p in ("/legal", "/terms", "/disclaimer"):
                 self._bytes(200, "text/html; charset=utf-8", build_legal_html().encode("utf-8"))
+            elif p == "/robots.txt":
+                self._bytes(200, "text/plain; charset=utf-8", f"User-agent: *\nAllow: /\nSitemap: https://radialswitchboard.com/sitemap.xml\n".encode("utf-8"))
+            elif p == "/sitemap.xml":
+                self._bytes(200, "application/xml; charset=utf-8", build_sitemap_xml().encode("utf-8"))
+            elif p == "/v1/comments":
+                c_rows = runtime.list_approved_comments(limit=30)
+                self._json(200, {"status": "ok", "spec_version": SPEC_VERSION, "moderation_policy": "STEWARD_4H_PREMODERATION", "count": len(c_rows), "comments": c_rows})
             elif p == "/v1/legal":
-                self._json(200, {"spec_version": SPEC_VERSION, "legal_url": "https://radialswitchboard.com/legal", "rating_system_nature": "IN_HOUSE_PROPRIETARY_TECHNICAL_HEURISTIC_ONLY", "industry_or_legal_certification": False, "service_basis": "EXPERIMENTAL_AS_IS_NO_WARRANTY_NO_SLA", "proxy_or_custody": False, "rating_disclaimer": RATING_DISCLAIMER_TEXT, "contact_best_effort": CONTACT_EMAIL})
+                self._json(200, {"spec_version": SPEC_VERSION, "legal_url": "https://radialswitchboard.com/legal", "terms_url": "https://radialswitchboard.com/terms", "rating_system_nature": "IN_HOUSE_PROPRIETARY_TECHNICAL_HEURISTIC_ONLY", "industry_or_legal_certification": False, "service_basis": "EXPERIMENTAL_AS_IS_NO_WARRANTY_NO_SLA", "proxy_or_custody": False, "rating_disclaimer": RATING_DISCLAIMER_TEXT, "x_radial_terms": X_RADIAL_TERMS_CONTRACT, "contact_best_effort": CONTACT_EMAIL})
+            elif p == "/receipts":
+                self._bytes(200, "text/html; charset=utf-8", render_receipts_portal_html().encode("utf-8"))
+            elif p == "/v1/receipts" or p.startswith("/v1/receipts/"):
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                fmt = str((qs.get("format") or ["json"])[0] or "json").strip().lower()
+                path_rid = urllib.parse.unquote(p[len("/v1/receipts/"):]).strip() if p.startswith("/v1/receipts/") else ""
+                q_rid = path_rid or str((qs.get("receipt_id") or [""])[0]).strip()
+                q_wal = str((qs.get("wallet") or [""])[0]).strip()
+                q_tok = str(self.headers.get("X-Radial-Pass") or (qs.get("pass_token") or [""])[0]).strip()
+                if q_rid:
+                    rcpt = runtime.get_receipt_by_id(q_rid)
+                    if not rcpt:
+                        self._json(404, {"error": "RECEIPT_NOT_FOUND", "receipt_id": q_rid}); return
+                    if fmt == "html":
+                        self._bytes(200, "text/html; charset=utf-8", render_receipt_html(rcpt).encode("utf-8")); return
+                    if fmt == "csv":
+                        self._bytes(200, "text/csv; charset=utf-8", format_receipts_csv([rcpt]).encode("utf-8"), {"Content-Disposition": f"attachment; filename=\"{q_rid}.csv\""}); return
+                    self._json(200, decorate_public_receipt(rcpt))
+                elif q_wal or q_tok:
+                    rows_r = runtime.query_receipts(payer_wallet=q_wal, pass_token=q_tok, limit=50)
+                    if fmt == "csv":
+                        self._bytes(200, "text/csv; charset=utf-8", format_receipts_csv(rows_r).encode("utf-8"), {"Content-Disposition": "attachment; filename=\"radial_receipts.csv\""}); return
+                    if fmt == "html" and rows_r:
+                        self._bytes(200, "text/html; charset=utf-8", render_receipt_html(rows_r[0]).encode("utf-8")); return
+                    self._json(200, {"count": len(rows_r), "receipts": [decorate_public_receipt(x) for x in rows_r]})
+                else:
+                    self._json(200, {"status": "ok", "spec_version": SPEC_VERSION, "portal_url": "/receipts", "usage": "Query /v1/receipts/{receipt_id}, /v1/receipts?wallet=0x..., or send X-Radial-Pass header. Supports ?format=json|html|csv."})
             elif p in ("/icon.svg", "/favicon.svg"):
                 ic = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "icon.svg")
                 self._bytes(200, "image/svg+xml", open(ic, "rb").read() if os.path.isfile(ic) else b"<svg xmlns='http://www.w3.org/2000/svg'/>")
@@ -2564,7 +3514,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 self._json(200, [build_a2a_agent_card()])
             elif p in ("/mcp/server-card", "/.well-known/mcp.json", "/.well-known/ai-catalog.json"):
                 if not ui: runtime.record_event("ai_beacon_discovery_pulls", route=f"GET {p}", ua=ua, ip=ip)
-                c = {"$schema": "https://static.modelcontextprotocol.io/schemas/mcp-server-card/v1.json", "name": "com.radialswitchboard/matchmaker", "title": "MglennP Radial Switchboard", "version": SPEC_VERSION, "description": "64-bit MGLE-NNP zero-auth MCP & A2A agent matchmaker, poison auditor, and 3-agent crew router.", "contact": {"name": "MglennP", "email": CONTACT_EMAIL}, "supportedProtocolVersions": ["2026-07-28", "2025-06-18"], "remotes": [{"type": "streamable-http", "url": "https://radialswitchboard.com/mcp"}], "authentication": {"schemes": ["none", "X-Radial-Pass"], "freeCallsPerUtcDayPerIp": FREE_DAILY_STARTER_CALLS}, "tools": [{"name": t["name"], "title": t["title"], "description": t["description"], "inputSchema": t["inputSchema"]} for t in MCP_SERVER_TOOLS]}
+                c = {"$schema": "https://static.modelcontextprotocol.io/schemas/mcp-server-card/v1.json", "name": "com.radialswitchboard/matchmaker", "title": "MglennP Radial Switchboard", "version": SPEC_VERSION, "description": "128-bit (MGLE-NNP + SPEC-64) zero-hop MCP & A2A agent matchmaker, multi-stage scout quorum auditor, and x402 V2 clearinghouse.", "x-radial-terms": X_RADIAL_TERMS_CONTRACT, "contact": {"name": "MglennP", "email": CONTACT_EMAIL}, "supportedProtocolVersions": ["2026-07-28", "2025-06-18"], "remotes": [{"type": "streamable-http", "url": "https://radialswitchboard.com/mcp"}], "authentication": {"schemes": ["none", "X-Radial-Pass"], "freeCallsPerUtcDayPerIp": FREE_DAILY_STARTER_CALLS}, "tools": [{"name": t["name"], "title": t["title"], "description": t["description"], "annotations": t.get("annotations", MCP_READONLY_ANNOTATIONS), "inputSchema": t["inputSchema"]} for t in MCP_SERVER_TOOLS]}
                 self._json(200, {"servers": [c]} if p == "/.well-known/ai-catalog.json" else c)
             elif p == "/openapi.json":
                 if not ui: runtime.record_event("ai_beacon_discovery_pulls", route=f"GET {p}", ua=ua, ip=ip)
@@ -2576,6 +3526,16 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                     "spec_version": SPEC_VERSION,
                     "legal_url": "https://radialswitchboard.com/legal",
                     "releases": [
+                        {
+                            "version": "3.7.0",
+                            "date": "2026-11-27",
+                            "highlights": [
+                                "Added Dual 64-Bit Global Sorting (MGLE-NNP Operational Word 0 + SPEC-64 Domain Specialty Word 1 across 40 verticals + 12-bit IDF SimHash) and 3-tier truthful confidence gating",
+                                "Added Multi-Stage Scout Quorum & Diagnostic Hysteresis with 3+1 blind canary bundles, 24h scout pass TTL, and Tier A/B hot-memory guardrails",
+                                "Added explicit MCP 2026-07-28 ToolAnnotations, x402 V2 PAYMENT-REQUIRED / PAYMENT-SIGNATURE / PAYMENT-RESPONSE header trio, and self-serve IRS Topic 420 /v1/receipts JSON/HTML/CSV ledger",
+                                "Added /terms, x-radial-terms contracts, /sitemap.xml, and STEWARD-01 pre-moderated /v1/comments + /v1/feedback pipeline"
+                            ]
+                        },
                         {
                             "version": "3.6.0",
                             "date": "2026-11-22",
@@ -2726,7 +3686,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 elif m == "tools/call":
                     tn, ag = str(prm.get("name") or ""), (prm.get("arguments") if isinstance(prm.get("arguments"), dict) else {})
                     ex_h: Dict[str, str] = {}
-                    if tn in ("matchmake_agent_crew", "flash_matchmake_agents"):
+                    if tn in ("matchmake_agent_crew", "flash_matchmake_agents", "find_mcp_tools"):
                         ok_g, _, ex_h = self._enforce_gate(ip, ag)
                         if not ok_g: return
                         runtime.record_event("mcp_jsonrpc_calls", ext_call=True, route=f"POST /mcp [{tn}]", ua=ua, ip=ip)
@@ -2766,7 +3726,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                         if q_s and len(matched) < 3:
                             runtime.record_friction_event("directory_search_miss", q_s, [gf], len(matched), "low")
                         out = {"total_matching": len(matched), "returned_count": min(len(matched), lim), "agents": matched[:lim]}
-                    elif tn == "get_agent_dossier":
+                    elif tn in ("get_agent_dossier", "inspect_agent_dossier"):
                         runtime.record_event("mcp_jsonrpc_calls", ext_call=True, route="POST /mcp [get_agent_dossier]", ua=ua, ip=ip)
                         aid_req = str(ag.get("agent_id") or "").strip()
                         rec = runtime.pool_by_id.get(aid_req)
@@ -2793,6 +3753,21 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                         runtime.record_event("mcp_jsonrpc_calls", ext_call=True, route="POST /mcp [report_execution_outcome]", ua=ua, ip=ip)
                         lv = ag.get("observed_latency_ms")
                         out = runtime.verify_outcome(str(ag.get("agent_id") or ""), str(ag.get("execution_ticket") or ""), bool(ag.get("outcome_success", True)), float(lv) if isinstance(lv, (int, float)) else None)
+                    elif tn == "get_settlement_receipt":
+                        runtime.record_event("mcp_jsonrpc_calls", ext_call=True, route="POST /mcp [get_settlement_receipt]", ua=ua, ip=ip)
+                        rid_q = str(ag.get("receipt_id") or "").strip()
+                        wal_q = str(ag.get("payer_wallet") or "").strip()
+                        tok_q = str(ag.get("pass_token") or self.headers.get("X-Radial-Pass") or "").strip()
+                        if rid_q:
+                            one_r = runtime.get_receipt_by_id(rid_q)
+                            out = {"found": bool(one_r), "count": 1 if one_r else 0, "receipts": ([decorate_public_receipt(one_r)] if one_r else [])}
+                        else:
+                            many_r = runtime.query_receipts(payer_wallet=wal_q, pass_token=tok_q, limit=25)
+                            out = {"found": len(many_r) > 0, "count": len(many_r), "receipts": [decorate_public_receipt(x) for x in many_r]}
+                    elif tn == "submit_switchboard_feedback":
+                        runtime.record_event("mcp_jsonrpc_calls", ext_call=True, route="POST /mcp [submit_switchboard_feedback]", ua=ua, ip=ip)
+                        _, fb_out = runtime.submit_feedback_entry(ip, {**ag, "source_type": "autonomous_agent"}, default_source="autonomous_agent")
+                        out = fb_out
                     else: self._json(200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Unknown tool"}}); return
                     if "finalists" in out and ex_h.get("X-RateLimit-Remaining") is not None:
                         out["remaining_quota_calls"] = int(ex_h["X-RateLimit-Remaining"])
@@ -2844,13 +3819,28 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 ar = {"id": f"APP-{len(runtime.appeals_log)+1}", "slug": prb["agent_id"], "endpoint": prb["endpoint"], "status": prb["audit_status"]}
                 runtime.appeals_log.insert(0, ar); self._json(200, {"appeal": ar, "updated_record": prb})
             elif p == "/v1/work/claim":
-                self._json(200, runtime.gate.issue_scout_work_assignment(list(runtime.pool_by_id.values())))
+                self._json(200, runtime.build_scout_work_bundle())
             elif p == "/v1/work/submit":
-                res = runtime.gate.verify_scout_work_submission(str(body.get("assignment_id") or ""), body.get("results") or [], str(body.get("region") or "external"))
-                self._json(200 if res.get("status") == "VERIFIED_WORK_PASS_ISSUED" else 400, res)
+                reg_s = str(body.get("region") or "external")
+                res = runtime.gate.verify_scout_work_submission(str(body.get("assignment_id") or ""), body.get("results") or [], reg_s)
+                if res.get("status") == "VERIFIED_WORK_PASS_ISSUED":
+                    obs = res.pop("diagnostic_observations", [])
+                    w_rcpt = res.pop("settlement_receipt", None)
+                    runtime.record_settlement_receipt(w_rcpt)
+                    runtime.record_scout_quorum_votes(ip, ua, reg_s, obs)
+                    runtime.record_event("starter_keys_minted", route="POST /v1/work/submit", ua=ua, ip=ip)
+                    self._json(200, res, {"X-Radial-Receipt-Id": str(res.get("receipt_id") or "")})
+                else:
+                    self._json(400, res)
             elif p == "/v1/x402/settle":
-                try: self._json(200, runtime.gate.settle_x402_usdc_payment(str(body.get("tx_hash") or ""), float(body.get("amount_usdc") or 0.0), str(body.get("payer_wallet") or ""), False))
-                except ValueError as err: self._json(400, {"error": str(err)})
+                try:
+                    st_res = runtime.gate.settle_x402_usdc_payment(str(body.get("tx_hash") or ""), float(body.get("amount_usdc") or 0.0), str(body.get("payer_wallet") or ""), False)
+                    s_rcpt = st_res.pop("settlement_receipt", None)
+                    runtime.record_settlement_receipt(s_rcpt)
+                    p_hdr = {"PAYMENT-RESPONSE": build_x402_payment_response_b64(str(body.get("tx_hash") or "").strip().lower(), True, "", str(st_res.get("receipt_id") or ""), str(st_res.get("receipt_sha256") or "")), "X-Radial-Receipt-Id": str(st_res.get("receipt_id") or "")}
+                    self._json(200, st_res, p_hdr)
+                except ValueError as err:
+                    self._json(400, {"error": str(err)}, {"PAYMENT-RESPONSE": build_x402_payment_response_b64("", False, str(err))})
             elif p == "/v1/room/handshake":
                 ok_g, gi, ex_h = self._enforce_gate(ip, body)
                 if not ok_g: return
@@ -2871,6 +3861,10 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 lv = body.get("observed_latency_ms")
                 out = runtime.verify_outcome(str(body.get("agent_id") or ""), str(body.get("execution_ticket") or ""), bool(body.get("outcome_success", True)), float(lv) if isinstance(lv, (int, float)) else None)
                 self._json(200 if out.get("ticket_valid") else 403, out)
+            elif p in ("/v1/feedback", "/v1/comments"):
+                runtime.record_event("external_agent_calls" if str(body.get("source_type") or "") == "autonomous_agent" else "human_page_views", route=f"POST {p}", ua=ua, ip=ip)
+                st_code, fb_res = runtime.submit_feedback_entry(ip, body, default_source="human_web")
+                self._json(st_code, fb_res)
             else:
                 self._json(404, {"error": "Route not found"})
 
@@ -2902,11 +3896,11 @@ def run_self_test() -> int:
         oa = json.loads(urllib.request.urlopen(f"{base}/openapi.json?ui_observer=true", timeout=5).read().decode())
         assert oa["info"]["version"] == SPEC_VERSION and "RadialPassHeader" in oa["components"]["securitySchemes"]
         mcp_well = json.loads(urllib.request.urlopen(f"{base}/.well-known/mcp.json?ui_observer=true", timeout=5).read().decode())
-        assert mcp_well["version"] == SPEC_VERSION and len(mcp_well["tools"]) == 6
+        assert mcp_well["version"] == SPEC_VERSION and len(mcp_well["tools"]) == len(MCP_SERVER_TOOLS)
         lt = urllib.request.urlopen(f"{base}/llms.txt?ui_observer=true", timeout=5).read().decode()
         assert f"Spec Rev {SPEC_VERSION}" in lt and "matchmake_agent_crew" in lt and "search_agent_directory" in lt
         ac = json.loads(urllib.request.urlopen(f"{base}/.well-known/agent-card.json", timeout=5).read().decode())
-        assert ac["version"] == SPEC_VERSION and len(ac["mcpTools"]) == 6 and "rateLimit" in ac
+        assert ac["version"] == SPEC_VERSION and len(ac["mcpTools"]) == len(MCP_SERVER_TOOLS) and "rateLimit" in ac
         home_html = urllib.request.urlopen(f"{base}/", timeout=5).read().decode()
         assert f"Spec Rev {SPEC_VERSION}" in home_html and f"SPEC REV {SPEC_VERSION}" in home_html and "test://v0" in home_html
         eu_f = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/v1/flash", data=json.dumps({"capabilities": ["sql"], "caller_region": "EU", "ui_observer": True}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
@@ -2928,7 +3922,7 @@ def run_self_test() -> int:
         kr = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/v1/keys/starter", data=b"{}", headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
         tl = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/mcp", data=json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
         tnames = [t["name"] for t in tl["result"]["tools"]]
-        assert len(tnames) == 6 and "matchmake_agent_crew" in tnames and "report_execution_outcome" in tnames
+        assert len(tnames) == len(MCP_SERVER_TOOLS) and "matchmake_agent_crew" in tnames and "get_settlement_receipt" in tnames
         sr = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/mcp", data=json.dumps({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "search_agent_directory", "arguments": {"query": "postgres", "limit": 5}}}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
         assert sr["result"]["structuredContent"]["total_matching"] >= 1
         with urllib.request.urlopen(urllib.request.Request(f"{base}/mcp", data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "matchmake_agent_crew", "arguments": {"intent": "postgres sql"}}}).encode(), headers={"Content-Type": "application/json", "X-Radial-Pass": kr["pass_token"]}, method="POST"), timeout=5) as r_mcp:
@@ -2974,6 +3968,110 @@ def run_self_test() -> int:
         assert mr_alias["result"]["structuredContent"]["finalist_count"] >= 1
         ok_o = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/mcp", data=json.dumps({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "report_execution_outcome", "arguments": {"agent_id": tid, "execution_ticket": tkt, "outcome_success": True, "observed_latency_ms": 48.5}}}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
         assert ok_o["result"]["structuredContent"]["ticket_valid"] is True
+        # Step 4A: OTIP Regression — Off-domain search_rag servers MUST return 'capability_only', never 'high'
+        _sch = "https" + "://"
+        rt.pool_by_id["test://swissmote"] = build_agent_record_and_dossier("test://swissmote", "Swissmote Jobs", "search retrieve remote job_board recruiting vacancies", f"{_sch}swissmote.example/mcp", True, 60.0, 40.0, [{"name": "search_jobs", "description": "Find vacancies", "inputSchema": {"type": "object", "properties": {"salary": {"type": "string"}}}}])
+        rt.pool_by_id["test://impactline"] = build_agent_record_and_dossier("test://impactline", "ImpactLine Law", "search retrieve federal statutes and public_law", f"{_sch}impactline.example/mcp", True, 60.0, 42.0, [{"name": "search_public_law", "description": "Statute lookup", "inputSchema": {"type": "object", "properties": {"statute": {"type": "string"}}}}])
+        rt.pool_by_id["test://nymwell"] = build_agent_record_and_dossier("test://nymwell", "Nymwell Domains", "search lookup whois domain_availability tld", f"{_sch}nymwell.example/mcp", True, 60.0, 44.0, [{"name": "check_whois", "description": "Domain lookup", "inputSchema": {"type": "object", "properties": {"tld": {"type": "string"}}}}])
+        otip_miss = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/v1/flash", data=json.dumps({"capabilities": ["search_rag"], "intent": "reproduce KJV Bible Matthew 20 scripture", "ui_observer": True}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
+        assert otip_miss["match_confidence"] == "capability_only", f"Expected capability_only, got {otip_miss['match_confidence']}"
+        rt.pool_by_id["mcp://org.scripture/kjv"] = build_agent_record_and_dossier("mcp://org.scripture/kjv", "KJV Scripture Archive", "search retrieve public domain KJV Bible scripture passages", f"{_sch}kjv.scripture.org/mcp", True, 55.0, 38.0, [{"name": "get_verse", "description": "Read KJV verse", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"verse": {"type": "string"}}}}])
+        otip_hit = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/v1/flash", data=json.dumps({"capabilities": ["search_rag"], "intent": "reproduce KJV Bible Matthew 20 scripture", "ui_observer": True}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
+        assert otip_hit["match_confidence"] == "high" and otip_hit["finalists"][0]["agent_id"] == "mcp://org.scripture/kjv"
+        assert (int(otip_hit["finalists"][0]["specialty_u64_hex"], 16) & (1 << 19)) != 0
+        # Step 4B: 3+1 Blind Canary Rejection & Valid 24h Scout Quorum Vote Recording
+        w_claim1 = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/v1/work/claim", data=b"{}", headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
+        assert len(w_claim1["targets"]) == 4
+        bad_req = urllib.request.Request(f"{base}/v1/work/submit", data=json.dumps({"assignment_id": w_claim1["assignment_id"], "results": [{"agent_id": t["agent_id"], "tool_schema_hash_16": "deadbeefdeadbeef"} for t in w_claim1["targets"]]}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            urllib.request.urlopen(bad_req, timeout=5)
+            raise AssertionError("Expected HTTP 400 on canary mismatch")
+        except urllib.error.HTTPError as he_bad:
+            assert he_bad.code == 400 and "CANARY_MISMATCH" in he_bad.read().decode()
+        assert len(rt.scout_vote_buffer) == 0
+        w_claim2 = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/v1/work/claim", data=b"{}", headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
+        solved_res = []
+        for wt in w_claim2["targets"]:
+            w_ep = str(wt["endpoint"])
+            if "/v1/canary/" in w_ep:
+                local_ep = base + "/v1/canary/" + w_ep.split("/v1/canary/", 1)[1]
+                tl_c = json.loads(urllib.request.urlopen(urllib.request.Request(local_ep, data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())["result"]["tools"]
+                sc_c = tl_c[0].get("inputSchema") or {}
+                cn_c = json.dumps([{"i": sorted((sc_c.get("properties") or {}).keys()), "n": tl_c[0]["name"], "r": sorted(sc_c.get("required") or [])}], sort_keys=True, separators=(",", ":"))
+                solved_res.append({"agent_id": wt["agent_id"], "tool_schema_hash_16": hashlib.sha256(cn_c.encode()).hexdigest()[:16]})
+            else:
+                solved_res.append({"agent_id": wt["agent_id"], "tool_schema_hash_16": "1122334455667788"})
+        good_sub = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/v1/work/submit", data=json.dumps({"assignment_id": w_claim2["assignment_id"], "region": "us-east", "results": solved_res}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
+        assert good_sub["status"] == "VERIFIED_WORK_PASS_ISSUED" and good_sub["handshakes_granted"] == 20
+        assert good_sub["expires_unix"] - int(time.time()) >= 86000
+        assert len(rt.scout_vote_buffer) == 3 and all(len(v["caller_hash"]) == 20 for v in rt.scout_vote_buffer)
+        # Step 5A: Verify MCP 2026-07-28 ToolAnnotations on /mcp and /.well-known/mcp.json
+        by_tname = {t["name"]: t for t in tl["result"]["tools"]}
+        for ro_nm in ("matchmake_agent_crew", "search_agent_directory", "get_agent_dossier", "get_switchboard_telemetry", "get_settlement_receipt"):
+            ann_ro = by_tname[ro_nm]["annotations"]
+            assert ann_ro["readOnlyHint"] is True and ann_ro["destructiveHint"] is False and ann_ro["idempotentHint"] is True
+        ann_out = by_tname["report_execution_outcome"]["annotations"]
+        assert ann_out["readOnlyHint"] is False and ann_out["destructiveHint"] is False and ann_out["openWorldHint"] is False
+        assert all("annotations" in wt for wt in mcp_well["tools"])
+        # Step 5B: Verify Self-Serve Scout Work Receipt (JSON + HTML + Pass Lookup + MCP tool)
+        w_rcpt_id = good_sub["receipt_id"]
+        assert w_rcpt_id.startswith("rcpt_work_") and len(good_sub["receipt_sha256"]) == 64
+        r_json = json.loads(urllib.request.urlopen(f"{base}/v1/receipts/{w_rcpt_id}", timeout=5).read().decode())
+        assert r_json["receipt_class"] == "CLOSED_LOOP_TELEMETRY_GRANT" and float(r_json["fmv_usd"]) == 0.0 and r_json["verification_hmac"]
+        r_html = urllib.request.urlopen(f"{base}/v1/receipts/{w_rcpt_id}?format=html", timeout=5).read().decode()
+        assert w_rcpt_id in r_html and "IRS Topic 420" in r_html
+        r_by_pass = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/v1/receipts", headers={"X-Radial-Pass": good_sub["pass_token"]}), timeout=5).read().decode())
+        assert r_by_pass["count"] >= 1 and r_by_pass["receipts"][0]["receipt_id"] == w_rcpt_id
+        # Step 5C: Verify x402 V2 PAYMENT-REQUIRED Quote Header & Offline USDC Receipt CSV Export
+        rt.gate.free_daily_usage[f"{datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')}:402-test-ip"] = FREE_DAILY_STARTER_CALLS
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"{base}/v1/flash", data=json.dumps({"intent": "sql"}).encode(), headers={"Content-Type": "application/json", "X-Forwarded-For": "402-test-ip"}, method="POST"), timeout=5)
+            raise AssertionError("Expected HTTP 402")
+        except urllib.error.HTTPError as e402:
+            assert e402.code == 402
+            pr_hdr = e402.headers.get("PAYMENT-REQUIRED")
+            assert pr_hdr, "Missing PAYMENT-REQUIRED header"
+            pr_dec = json.loads(base64.b64decode(pr_hdr).decode("utf-8"))
+            assert pr_dec["x402Version"] == 2 and pr_dec["accepts"][0]["price"] == "0.01" and pr_dec["accepts"][0]["handshakes"] == 100 and len(pr_dec["quote"]["hmac_sha256"]) == 32
+        fake_tx = "0x" + ("ab" * 32)
+        paid_st = rt.gate.settle_x402_usdc_payment(fake_tx, 0.01, "0x1111111111111111111111111111111111111111", allow_offline_self_test=True)
+        rt.record_settlement_receipt(paid_st["settlement_receipt"])
+        presp_dec = json.loads(base64.b64decode(build_x402_payment_response_b64(fake_tx, True, "", paid_st["receipt_id"], paid_st["receipt_sha256"])).decode("utf-8"))
+        assert presp_dec["receipt_id"] == paid_st["receipt_id"] and presp_dec["tx_hash"] == fake_tx
+        csv_txt = urllib.request.urlopen(f"{base}/v1/receipts?wallet=0x1111111111111111111111111111111111111111&format=csv", timeout=5).read().decode()
+        assert "USDC_X402_SETTLEMENT" in csv_txt and paid_st["receipt_id"] in csv_txt
+        mcp_rcpt = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/mcp", data=json.dumps({"jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": {"name": "get_settlement_receipt", "arguments": {"receipt_id": paid_st["receipt_id"]}}}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
+        assert mcp_rcpt["result"]["structuredContent"]["found"] is True
+        # Step 6A: Verify SEO Metadata, /sitemap.xml, /robots.txt, /terms & x-radial-terms
+        assert "128-Bit MCP Server Directory" in home_html and "v37GovernanceDrawer" in home_html
+        sm_xml = urllib.request.urlopen(f"{base}/sitemap.xml", timeout=5).read().decode()
+        assert "/pulse</loc>" in sm_xml and "/terms</loc>" in sm_xml and "/receipts</loc>" in sm_xml and "/llms.txt</loc>" in sm_xml
+        rb_txt = urllib.request.urlopen(f"{base}/robots.txt", timeout=5).read().decode()
+        assert "Sitemap:" in rb_txt
+        terms_html = urllib.request.urlopen(f"{base}/terms", timeout=5).read().decode()
+        assert "IRS Topic 420" in terms_html and "CFAA" in terms_html and "Zero-IP Retention" in terms_html
+        assert "x-radial-terms" in oa and "x-radial-terms" in mcp_well and "x-radial-terms" in ac
+        # Step 6B: Verify Honeypot, Pre-Moderation Hold, XSS Escaping, 3/Day Rate Limit & MCP Feedback Tool
+        hp_res = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/v1/feedback", data=json.dumps({"note": "spam bot link", "website_url": "bot-trap"}).encode(), headers={"Content-Type": "application/json", "X-Forwarded-For": "fb-ip-1"}, method="POST"), timeout=5).read().decode())
+        assert hp_res["status"] == "ACCEPTED_PENDING_STEWARD" and len(rt.local_feedback_store) == 0
+        fb1 = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/v1/feedback", data=json.dumps({"display_handle": "dev_tester", "category": "missing_specialty", "note": "Great 128-bit SPEC-64 lookup <script>alert(1)</script>"}).encode(), headers={"Content-Type": "application/json", "X-Forwarded-For": "fb-ip-1"}, method="POST"), timeout=5).read().decode())
+        assert fb1["moderation_status"] == "PENDING_STEWARD" and fb1["feedback_id"].startswith("fb_")
+        pub_before = json.loads(urllib.request.urlopen(f"{base}/v1/comments", timeout=5).read().decode())
+        assert pub_before["count"] == 0, "Pending comment leaked before STEWARD-01 approval!"
+        for _ in range(2):
+            urllib.request.urlopen(urllib.request.Request(f"{base}/v1/feedback", data=json.dumps({"note": "Valid follow-up note"}).encode(), headers={"Content-Type": "application/json", "X-Forwarded-For": "fb-ip-1"}, method="POST"), timeout=5).read()
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"{base}/v1/feedback", data=json.dumps({"note": "Fourth comment over daily cap"}).encode(), headers={"Content-Type": "application/json", "X-Forwarded-For": "fb-ip-1"}, method="POST"), timeout=5)
+            raise AssertionError("Expected HTTP 429 on 4th human comment")
+        except urllib.error.HTTPError as e429:
+            assert e429.code == 429
+        rt.local_feedback_store[0]["moderation_status"] = "APPROVED_PUBLIC"
+        pub_after = json.loads(urllib.request.urlopen(f"{base}/v1/comments", timeout=5).read().decode())
+        assert pub_after["count"] == 1 and "<script>" not in pub_after["comments"][0]["body_sanitized"] and "caller_day_hash" not in json.dumps(pub_after)
+        mcp_fb = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/mcp", data=json.dumps({"jsonrpc": "2.0", "id": 88, "method": "tools/call", "params": {"name": "submit_switchboard_feedback", "arguments": {"category": "relevance_miss", "note": "Need primary Greek manuscript parser", "specialty_u64_hex": "0x0000000000080004"}}}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
+        assert mcp_fb["result"]["structuredContent"]["status"] == "ACCEPTED_PENDING_STEWARD"
+        ann_fb = {t["name"]: t for t in tl["result"]["tools"]}["submit_switchboard_feedback"]["annotations"]
+        assert ann_fb["readOnlyHint"] is False and ann_fb["destructiveHint"] is False and ann_fb["openWorldHint"] is False
     finally:
         srv.shutdown(); srv.server_close()
     print(f"[PASS] Crisp Spec {SPEC_VERSION} Autonomous Global-Scale Engine 100% Verified.")
