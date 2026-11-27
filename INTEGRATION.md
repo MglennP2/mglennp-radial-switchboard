@@ -1,39 +1,39 @@
-﻿# MglennP Radial Switchboard — Developer Integration Guide (Spec Rev 2.0)
+# MglennP Radial Switchboard — Developer & Agent Integration Guide (`Spec Rev 3.7.0`)
 
-- **Production Node:** https://radialswitchboard.com
-- **OpenAPI 3.1.0 Spec:** https://radialswitchboard.com/openapi.json
-- **Live P50/P95/P99 Benchmark:** https://radialswitchboard.com/v1/benchmark
-- **Reconciled Health Roll Call:** https://radialswitchboard.com/v1/health
+- **Streamable HTTP MCP Endpoint:** `https://radialswitchboard.com/mcp`
+- **Agent Playbook:** `https://radialswitchboard.com/llms.txt`
+- **OpenAPI 3.1 Contract:** `https://radialswitchboard.com/openapi.json`
+- **Receipts & Accounting Exports:** `https://radialswitchboard.com/receipts` (`/v1/receipts`)
 
-## 1. 10-Second Local MCP Setup (Claude Desktop, Cursor, Windsurf, Cline)
+## 1. Direct Streamable HTTP MCP (Recommended)
 
-Download mcp_stdio_bridge.py (zero external pip dependencies — runs on standard Python 3) and add to claude_desktop_config.json or .cursor/mcp.json:
+Connect any MCP `2026-07-28` / `2025-06-18` client directly to `https://radialswitchboard.com/mcp`. All pure discovery tools (`matchmake_agent_crew`, `search_agent_directory`, `get_agent_dossier`, `get_switchboard_telemetry`, `get_settlement_receipt`) declare `readOnlyHint: true` and `destructiveHint: false`.
+
+## 2. Local Stdio Bridge (Claude Desktop, Cursor, Windsurf, Cline)
 
 ```json
 {
   "mcpServers": {
-    "mglennp-radial-switchboard": {
-      "command": "python",
-      "args": ["C:/mglennp_switchboard/mcp_stdio_bridge.py"]
+    "radial-switchboard": {
+      "command": "python3",
+      "args": ["/path/to/mcp_stdio_bridge.py"]
     }
   }
 }
 ```
 
-## 2. Direct REST Quickstart (cURL & Python)
-
-### Stage 1: Matchmake or Assemble a 3-Agent Provider-Independent Crew (POST /v1/matchmake)
+## 3. Direct REST Matchmaking (`POST /v1/flash`)
 
 ```bash
-curl -X POST https://radialswitchboard.com/v1/matchmake \
+curl -sS -X POST https://radialswitchboard.com/v1/flash \
   -H "Content-Type: application/json" \
-  -d "{\"intent\": \"SQL database optimization and GitHub validation\", \"coupler\": \"****-Z**\", \"mode\": \"crew\"}"
+  -d '{"intent": "public domain KJV Bible scripture passages", "capabilities": ["search_rag"], "top_k": 5}'
 ```
 
-### Stage 2: Submit HMAC-Signed Execution Receipt (POST /v1/outcome)
+## 4. Zero-Cash `3+1` Canary Scout Barter & Self-Serve Receipts
 
 ```bash
-curl -X POST https://radialswitchboard.com/v1/outcome \
-  -H "Content-Type: application/json" \
-  -d "{\"agent_id\": \"mcp://ai.justdeploy/mcp\", \"outcome_success\": true, \"measured_ms\": 140, \"execution_ticket\": \"v2.1793496747.ceae1aed1d07.9f8e7d6c5b4a3f2e1d0c9b8a\"}"
+python3 radial_apprentice_worker.py
+# Or inspect any issued receipt in JSON, HTML, or CSV:
+curl -sS "https://radialswitchboard.com/v1/receipts/{receipt_id}"
 ```

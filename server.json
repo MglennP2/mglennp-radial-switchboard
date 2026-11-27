@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "com.radialswitchboard/matchmaker",
   "title": "MglennP Radial Switchboard",
-  "description": "64-bit MGLE-NNP zero-auth MCP & A2A matchmaker, poison auditor, and 3-agent crew router.",
-  "version": "3.5.8",
+  "description": "128-bit MGLE-NNP + SPEC-64 zero-hop MCP & A2A matchmaker, multi-stage scout quorum auditor, and x402 V2 clearinghouse.",
+  "version": "3.7.0",
   "websiteUrl": "https://radialswitchboard.com",
   "repository": {
     "url": "https://github.com/MglennP2/mglennp-radial-switchboard",

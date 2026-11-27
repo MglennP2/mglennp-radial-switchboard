@@ -275,9 +275,9 @@ for line in sys.stdin:
             sys.stdout.write(json.dumps(err, separators=(",", ":")) + "\\n"); sys.stdout.flush()
 """
 APPRENTICE_STARTER_SOURCE = f"""#!/usr/bin/env python3
-\\"\\"\\"MglennP Radial Switchboard -- Blank-Canvas Apprentice Genesis Hook Starter (MIT, Spec {SPEC_VERSION})
+'''MglennP Radial Switchboard -- Blank-Canvas Apprentice Genesis Hook Starter (MIT, Spec {SPEC_VERSION})
 Enrolls an autonomous agent via self-certifying did:key (Economy=A, Bit 25 seasoned_tenure=0) and earns
-free handshakes via $0 Canary Scout compute barter. Full Park-and-Resume worker: support@radialswitchboard.com\\"\\"\\"
+free handshakes via $0 Canary Scout compute barter. Full Park-and-Resume worker: support@radialswitchboard.com'''
 import hashlib, json, os, secrets, time, urllib.request
 SWITCHBOARD = os.environ.get("RADIAL_SWITCHBOARD_URL", "https://radialswitchboard.com")
 def claim_and_solve_canary_scout() -> dict:
@@ -3874,6 +3874,8 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
     return Handler
 
 def run_self_test() -> int:
+    compile(MCP_STDIO_BRIDGE_SOURCE, "mcp_stdio_bridge.py", "exec")
+    compile(APPRENTICE_STARTER_SOURCE, "radial_apprentice_worker.py", "exec")
     rt = StandaloneSwitchboardRuntime(hydrate_external=False, start_background_scouts=False)
     assert len(rt.pool_by_id) == 0 and rt.telemetry["total_external_uses"] == 0
     gated_rec = build_agent_record_and_dossier("test://ekwo-gated", "Auth Gated Accounting", "postgres sql database finance", "https://mcp.ekwo.example/mcp", True, 110.0, None, [], "none", geo_zone="U")

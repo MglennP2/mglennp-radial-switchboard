@@ -1,6 +1,6 @@
-﻿MIT License
+MIT License
 
-Copyright (c) 2026 MglennP
+Copyright (c) 2026 MglennP Radial Switchboard (https://radialswitchboard.com)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -19,3 +19,17 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+===============================================================================
+RADIAL PHONEBOOK DATABASE & TELEMETRY RESERVATION NOTICE
+===============================================================================
+The MIT License above applies strictly to the source code, protocol specifications
+(MGLE-NNP and SPEC-64), stdio bridge wrappers, and cryptographic verifier scripts
+contained within this repository.
+
+The live Radial Switchboard phonebook database, longitudinal multi-cycle reliability
+telemetry, multi-stage scout quorum state tracking, STEWARD-01 canary weights, and
+associated service marks ("MglennP", "Radial Switchboard") remain the exclusive
+property of the operator. Bulk scraping, unauthorized redistribution, or commercial
+resale of the live telemetry phonebook database without explicit API authorization
+is strictly prohibited.
