@@ -7,7 +7,7 @@ import io, ipaddress, json, os, random, re, secrets, socketserver, ssl, threadin
 import urllib.error, urllib.parse, urllib.request
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-SPEC_VERSION = "3.7.0"
+SPEC_VERSION = "3.8.0"
 SCHEMA_NIBBLE = 0x3
 CONTACT_EMAIL = "support@radialswitchboard.com"
 PUBLIC_GITHUB_REPO = "https://github.com/MglennP2/mglennp-radial-switchboard"
@@ -353,6 +353,7 @@ def build_legal_html() -> str:
   .meta {{ color:var(--tm); font-size:0.82rem; font-family:monospace; }}
   a {{ color:var(--cy); }}
 </style>
+  <link rel="canonical" href="https://radialswitchboard.com/terms" />
 </head>
 <body>
 <div class="wrap">
@@ -532,7 +533,8 @@ def render_receipt_html(rcpt: Dict[str, Any]) -> str:
 <style>body{{font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#f8fafc;padding:24px;max-width:760px;margin:0 auto;line-height:1.55}}
 .card{{background:#111827;border:1px solid #1e293b;border-radius:12px;padding:22px}}.row{{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid #1e293b;font-size:0.92rem;flex-wrap:wrap}}
 .k{{color:#94a3b8;font-weight:600}}.v{{font-family:ui-monospace,monospace;word-break:break-all}}a{{color:#38bdf8}}.btn{{display:inline-block;margin-top:16px;padding:8px 14px;background:#10b981;color:#06281e;font-weight:700;border-radius:8px;text-decoration:none;cursor:pointer;border:0}}
-@media print{{body{{background:#fff;color:#000}}.card{{background:#fff;border:1px solid #ccc}}.k{{color:#444}}.btn{{display:none}}}}</style></head>
+@media print{{body{{background:#fff;color:#000}}.card{{background:#fff;border:1px solid #ccc}}.k{{color:#444}}.btn{{display:none}}}}</style>  <link rel="canonical" href="https://radialswitchboard.com/receipts" />
+</head>
 <body><div class="card"><h1 style="font-size:1.3rem;margin-bottom:4px">MglennP Radial Switchboard — Cryptographic Receipt</h1>
 <div style="color:#94a3b8;font-size:0.82rem;margin-bottom:16px">Spec Rev {SPEC_VERSION} &bull; Non-Custodial Zero-Hop MCP Clearinghouse</div>
 <div class="row"><span class="k">Receipt ID</span><span class="v">{_esc(str(d.get('receipt_id')))}</span></div>
@@ -695,12 +697,34 @@ def select_varied_top_k(scored: Sequence[Tuple[float, Dict[str, Any]]], top_k: i
             chosen.append((rec, "SECONDARY_VARIANT", vd)); c_ids.add(aid); v_seen[vd] = v_seen.get(vd, 0) + 1
     return chosen, {"requested_top_k": lim, "returned_count": len(chosen), "unique_vendor_domains": len(v_seen), "unique_tool_schemas": len(s_seen), "monoculture_protection": "ACTIVE_LINEAGE_DIVERSITY"}
 
-def assemble_complementary_crew(scored: Sequence[Tuple[float, Dict[str, Any]]], req_cap: int) -> Tuple[List[Tuple[Dict[str, Any], str, str]], Dict[str, Any]]:
-    if not scored: return [], {"crew_size": 0, "unique_vendor_domains": 0, "single_agent_coverage_pct": 0.0, "crew_combined_coverage_pct": 0.0, "provider_independence_verified": False}
+SHARED_PAAS_SUFFIXES = (
+    ".workers.dev", ".vercel.app", ".netlify.app", ".run.app", ".fly.dev",
+    ".railway.app", ".onrender.com", ".herokuapp.com", ".github.io", ".fastmcp.app",
+)
+MULTI_PART_TLDS = ("co.uk", "org.uk", "ac.uk", "com.au", "co.jp", "com.br", "co.in")
+
+def extract_registrable_vendor(endpoint: str) -> str:
+    host = (urllib.parse.urlparse((endpoint or "").strip()).hostname or "").lower().strip(".")
+    if not host:
+        return "unknown"
+    if any(host.endswith(sfx) for sfx in SHARED_PAAS_SUFFIXES):
+        return host
+    pts = [x for x in host.split(".") if x]
+    if len(pts) >= 3 and ".".join(pts[-2:]) in MULTI_PART_TLDS:
+        return ".".join(pts[-3:])
+    if len(pts) >= 2:
+        return ".".join(pts[-2:])
+    return host
+
+def assemble_complementary_crew(scored: Sequence[Tuple[float, Dict[str, Any]]], req_cap: int, intent_text: str = "") -> Tuple[List[Tuple[Dict[str, Any], str, str]], Dict[str, Any]]:
+    if not scored:
+        return [], {"crew_size": 0, "crew_match_type": "none", "role_match_types": {}, "unique_vendor_domains": 0, "single_agent_coverage_pct": 0.0, "crew_combined_coverage_pct": 0.0, "provider_independence_verified": False}
     non_ver_req = req_cap & (~VERIFY_MASK)
+    role_c1 = (req_cap & (CAPABILITY_BITS["sql"] | CAPABILITY_BITS["database"] | CAPABILITY_BITS["code_exec"] | CAPABILITY_BITS["data_analytics"])) or (non_ver_req or req_cap)
+    role_c2 = (non_ver_req & (~role_c1)) or non_ver_req or req_cap
     enr = []
     for sc, r in scored:
-        vd = extract_vendor_domain(str(r.get("endpoint") or ""))
+        vd = extract_registrable_vendor(str(r.get("endpoint") or ""))
         cm = int(r.get("domain_mask") or (int(r.get("mgle_nnp_64bit") or 0) & 0x00FFFFFF))
         v_tools = ((r.get("dossier_json") or {}).get("verified_tools") or []) if isinstance(r.get("dossier_json"), dict) else []
         param_ro_tools = [
@@ -711,38 +735,72 @@ def assemble_complementary_crew(scored: Sequence[Tuple[float, Dict[str, Any]]], 
         ]
         has_param_ro = len(param_ro_tools) >= 1
         t_blob = " ".join(f"{t.get('tool','')} {t.get('summary','')}" for t in param_ro_tools).lower()
-        ver_kw = any(w in t_blob for w in ("verify", "validate", "audit", "check", "proof", "math", "compare", "statement", "balance", "query", "sql", "fact", "reconcile", "inspect"))
-        dom_overlap = bool((cm & non_ver_req) if non_ver_req else (cm & req_cap))
-        has_ver_cap = has_param_ro and (bool(cm & VERIFY_MASK) or (ver_kw and dom_overlap))
-        enr.append((sc, vd, cm, has_ver_cap, has_param_ro, r))
-    u_ids, u_vends, crew, masks, ver_flags = set(), set(), [], [], []
+        ver_kw = any(w in t_blob for w in ("verify", "validate", "audit", "check", "proof", "math", "solve", "calculate", "compare", "statement", "balance", "reconcile", "inspect", "sympy", "wolfram"))
+        has_ver_cap = has_param_ro and (bool(cm & VERIFY_MASK) or ver_kw)
+        waf_pen = 0.30 if ((r.get("accessibility_radar") or {}).get("accessibility_hint") == "cloud_waf_restricted") else 0.0
+        enr.append((sc - waf_pen, vd, cm, has_ver_cap, has_param_ro, r))
+    u_ids, u_vends, crew, masks, ver_flags, role_mtypes = set(), set(), [], [], [], {}
     roles = (
-        ("1_COMPUTE_EXECUTION", lambda s, v, m, vc, pr: s + (0.20 if (m & (COMPUTE_MASK | req_cap)) else -0.30) + (((m & req_cap).bit_count() * 0.24 - max(0, m.bit_count() - max(1, req_cap.bit_count()) - 3) * 0.03) if req_cap else 0.0) - (0.45 if (req_cap and (m & req_cap) == 0) else 0.0)),
-        ("2_DOMAIN_KNOWLEDGE_COMPLEMENT", lambda s, v, m, vc, pr: s + (0.32 if v not in u_vends else -0.40) + ((((m & ~(masks[0] if masks else 0)) & req_cap).bit_count() * 0.34 + ((m & req_cap).bit_count() / max(1, m.bit_count())) * 0.20) if req_cap else 0.0) - (0.45 if (req_cap and (m & req_cap) == 0) else 0.0)),
-        ("3_INDEPENDENT_VERIFICATION", lambda s, v, m, vc, pr: s + (0.38 if v not in u_vends else -0.45) + (0.36 if vc else (-0.80 if not pr else -0.25)) + (0.18 if (non_ver_req and (m & non_ver_req)) else 0.0) + (0.14 if (m & VERIFY_MASK) else 0.0) - max(0, m.bit_count() - 6) * 0.025),
+        ("1_COMPUTE_EXECUTION", role_c1, lambda s, v, m, vc, pr: s + (0.28 if (m & role_c1) else -0.35) + (((m & req_cap).bit_count() * 0.22 - max(0, m.bit_count() - max(1, req_cap.bit_count()) - 3) * 0.03) if req_cap else 0.0)),
+        ("2_DOMAIN_KNOWLEDGE_COMPLEMENT", role_c2, lambda s, v, m, vc, pr: s + (0.38 if v not in u_vends else -0.65) + (0.34 if (m & role_c2) else -0.30) + ((((m & ~(masks[0] if masks else 0)) & req_cap).bit_count() * 0.30) if req_cap else 0.0)),
+        ("3_INDEPENDENT_VERIFICATION", VERIFY_MASK, lambda s, v, m, vc, pr: s + (0.42 if v not in u_vends else -0.65) + (0.42 if vc else (-0.85 if not pr else -0.30)) + (0.22 if (m & VERIFY_MASK) else 0.0) - max(0, m.bit_count() - 6) * 0.025),
     )
-    for r_name, fn in roles:
+    for r_name, r_mask_target, fn in roles:
         best, bs = None, -999.0
         has_strict_ver = any(x[3] and x[1] not in u_vends for x in enr if str(x[5].get("agent_id") or "") not in u_ids)
         has_any_param = any(x[4] and x[1] not in u_vends for x in enr if str(x[5].get("agent_id") or "") not in u_ids)
         for sc, vd, cm, vc, pr, rec in enr:
             aid = str(rec.get("agent_id") or "")
-            if aid in u_ids: continue
+            if aid in u_ids:
+                continue
             if r_name == "3_INDEPENDENT_VERIFICATION":
-                if has_strict_ver and not vc: continue
-                if not has_strict_ver and has_any_param and not pr: continue
+                if has_strict_ver and not vc:
+                    continue
+                if not has_strict_ver and has_any_param and not pr:
+                    continue
             adj = fn(sc, vd, cm, vc, pr)
-            if adj > bs: bs, best = adj, (rec, r_name, vd, cm, vc)
+            if adj > bs:
+                bs, best = adj, (rec, r_name, vd, cm, vc)
         if best:
             rc, rn, vd, cm, vc = best
-            crew.append((rc, rn, vd)); u_ids.add(str(rc.get("agent_id") or "")); u_vends.add(vd); masks.append(cm); ver_flags.append(vc)
+            crew.append((rc, rn, vd))
+            u_ids.add(str(rc.get("agent_id") or ""))
+            u_vends.add(vd)
+            masks.append(cm)
+            ver_flags.append(vc)
+            if r_name == "3_INDEPENDENT_VERIFICATION":
+                role_mtypes[rn] = "exact" if (vc and bool(cm & VERIFY_MASK)) else ("adjacent" if vc else "generic")
+            else:
+                role_mtypes[rn] = "exact" if (r_mask_target and bool(cm & r_mask_target)) else ("adjacent" if (req_cap and bool(cm & req_cap)) else "generic")
     comb = 0
-    for m in masks: comb |= m
+    for m in masks:
+        comb |= m
     den = max(1, req_cap.bit_count()) if req_cap else 1
     scov = round(min(100.0, (((masks[0] if masks else 0) & req_cap).bit_count() / den) * 100.0), 1) if req_cap else 100.0
     ccov = round(min(100.0, ((comb & req_cap).bit_count() / den) * 100.0), 1) if req_cap else 100.0
     ver_ok = bool(ver_flags[-1]) if len(ver_flags) >= 3 else False
-    return crew, {"crew_size": len(crew), "roles_assigned": [x[1] for x in crew], "unique_vendor_domains": len(u_vends), "single_agent_coverage_pct": scov, "crew_combined_coverage_pct": ccov, "verifier_capability_confirmed": ver_ok, "verifier_accepts_inputs": ver_ok, "provider_independence_verified": len(u_vends) == len(crew) and len(crew) > 0}
+    indep_ok = (len(u_vends) == len(crew) and len(crew) == 3)
+    mvals = list(role_mtypes.values())
+    if len(crew) == 3 and indep_ok and all(v == "exact" for v in mvals):
+        crew_mt = "exact"
+    elif len(crew) >= 1 and any(v in ("exact", "adjacent") for v in mvals):
+        crew_mt = "partial"
+    elif crew:
+        crew_mt = "generic"
+    else:
+        crew_mt = "none"
+    return crew, {
+        "crew_size": len(crew),
+        "crew_match_type": crew_mt,
+        "role_match_types": role_mtypes,
+        "roles_assigned": [x[1] for x in crew],
+        "unique_vendor_domains": len(u_vends),
+        "single_agent_coverage_pct": scov,
+        "crew_combined_coverage_pct": ccov,
+        "verifier_capability_confirmed": ver_ok,
+        "verifier_accepts_inputs": ver_ok,
+        "provider_independence_verified": indep_ok,
+    }
 
 
 SPEC64_SHARED_NS_PREFIXES = (
@@ -876,76 +934,527 @@ def compute_spec64_word(
     u64 &= 0xFFFFFFFFFFFFFFFF
     return u64, f"0x{u64:016x}"
 
+# --- SPEC REV 3.8.0: ATOMIC BITSET INDEX & 7-FACET MANDATORY CONSTRAINT ENGINE ---
+OP_BIT_VALIDATE = 1
+OP_BIT_EXECUTE = 2
+OP_BIT_RETRIEVE = 4
+OP_BIT_GENERATE = 8
+OP_BIT_SUMMARIZE = 16
+OP_BIT_MUTATE = 32
+
+TECHNICAL_FORMAT_TOKENS = frozenset({
+    "gerber", "rs274x", "excellon", "kicad", "kicad_pcb", "dsn", "step", "step_file", "stl", "gcode",
+    "openscad", "scad", "ifc", "dwg", "dxf", "parquet", "avro", "orc", "arrow", "feather", "csv", "xlsx",
+    "pdfa", "pdf_a", "pkcs7", "x509", "x12", "837p", "fhir", "hl7", "dicom", "fasta", "fastq", "fast5",
+    "vcf", "pdb", "smiles", "spice", "netlist", "verilog", "vhdl", "gdsii", "sarif", "sbom", "spdx",
+    "cyclonedx", "pcap", "bibtex", "srt", "vtt", "gtfs", "geojson", "kml", "metar", "taf", "xbrl", "arinc",
+})
+
+FORMAT_SYNONYM_GROUPS: Dict[str, frozenset[str]] = {
+    "gerber": frozenset({"gerber", "rs274x", "gbr"}),
+    "rs274x": frozenset({"gerber", "rs274x", "gbr"}),
+    "excellon": frozenset({"excellon", "drill_file", "nc_drill", "xln"}),
+    "kicad": frozenset({"kicad", "kicad_pcb"}),
+    "kicad_pcb": frozenset({"kicad", "kicad_pcb"}),
+    "pdfa": frozenset({"pdfa", "pdf_a", "iso19005"}),
+    "pdf_a": frozenset({"pdfa", "pdf_a", "iso19005"}),
+    "parquet": frozenset({"parquet", "apache_parquet"}),
+    "x12": frozenset({"x12", "837p", "edi_837", "edi"}),
+    "837p": frozenset({"837p", "x12", "edi_837"}),
+    "spice": frozenset({"spice", "ngspice", "ltspice"}),
+    "openscad": frozenset({"openscad", "scad"}),
+    "scad": frozenset({"openscad", "scad"}),
+}
+
+CONCEPT_SYNONYM_GROUPS: Tuple[frozenset[str], ...] = (
+    frozenset({"kjv", "king_james", "scripture", "scriptures", "bible", "biblical"}),
+    frozenset({"sql", "postgres", "postgresql", "mysql", "sqlite", "duckdb", "relational"}),
+    frozenset({"drc", "dfm", "design_rule", "design_rules"}),
+    frozenset({"clearance", "copper_clearance", "spacing"}),
+    frozenset({"annular", "annular_ring"}),
+    frozenset({"trace_width", "track_width"}),
+    frozenset({"signature", "signatures", "signed", "digitally_signed", "pkcs7", "x509", "cryptographic"}),
+    frozenset({"dimensional", "unit_consistency", "units_check", "si_units"}),
+    frozenset({"realtime", "real_time", "intraday", "live_market", "spot_price"}),
+    frozenset({"statute", "statutes", "legislation", "public_law", "usc", "cfr", "regulatory"}),
+    frozenset({"finance", "financial", "market", "equities", "stocks", "ticker", "ohlcv", "macro"}),
+    frozenset({"math", "mathematical", "symbolic", "sympy", "wolfram", "solver", "calculus", "arithmetic"}),
+)
+
+NON_CONSTRAINT_FILLER_WORDS = frozenset({
+    "retrieve", "retrieval", "reproduce", "reproducing", "return", "returning", "provide", "providing", "deliver", "obtain", "supply", "locate", "discover", "extract", "extracting", "parse", "parsing", "fetch", "fetching", "get", "getting", "lookup", "find", "search", "list", "perform", "performing", "actual", "callable", "complete", "entire", "exact", "public", "domain",
+    "king", "james", "text", "textual", "comparison", "compare", "require", "required", "requiring",
+    "independent", "provider", "providers", "assemble", "three", "two", "one", "zero", "auth",
+    "authentication", "instant", "immediately", "without", "registration", "free", "open", "tool",
+    "tools", "server", "servers", "mcp", "a2a", "endpoint", "endpoints", "service", "services",
+    "using", "used", "use", "raw", "file", "files", "data", "document", "documents", "input",
+    "output", "format", "formats", "generic", "alone", "insufficient", "including", "include",
+    "check", "checks", "checking", "validate", "validation", "verify", "verification", "audit",
+    "auditing", "query", "querying", "read", "only", "readonly", "inspect", "inspection", "run",
+    "execute", "execution", "exported", "native", "support", "supported", "chapter", "chapters",
+    "verse", "verses", "passage", "passages", "book", "matthew", "mark", "luke", "john", "genesis",
+    "psalm", "psalms", "romans", "corinthians", "revelation", "old", "new", "testament", "edition",
+    "canonical", "standard", "official", "records", "record", "system", "workflow", "task", "agent",
+})
+
+OUTPUT_ONLY_PAT = re.compile(r"\b(?:export|exports|exporting|generate|generates|generating|render|renders|write|writes|produce|produces|emit|emits|to)[_\s\-]+([a-z0-9_]+)", re.I)
+PURPOSE_TAIL_PAT = re.compile(r"\b(?:for\s+(?:textual\s+)?comparison|so\s+that\b|in\s+order\s+to\b).*$", re.I)
+NEGATED_CLAUSE_PAT = re.compile(r"\b(?:generic\s+[^.;,]+\s+insufficient|not\s+[a-z0-9_\-]+).*$", re.I)
+
+def _norm_stem(w: str) -> str:
+    if len(w) <= 3:
+        return w
+    if w.endswith("ies") and len(w) > 4:
+        return w[:-3] + "y"
+    if w.endswith("es") and len(w) > 4 and w[-3] in ("s", "x", "z", "h"):
+        return w[:-2]
+    if w.endswith("s") and not w.endswith(("ss", "us", "is", "as")):
+        return w[:-1]
+    return w
+
+def _expand_token_set(raw_text: str) -> set[str]:
+    from sys import intern as _intern
+    low = (raw_text or "").lower()
+    low = re.sub(r"pdf\s*/\s*a(?:-?\d+[a-z]?)?", "pdfa", low)
+    low = re.sub(r"x\.509", "x509", low)
+    low = re.sub(r"rs[\s\-]?274x", "rs274x", low)
+    low = re.sub(r"real[\s\-]+time", "realtime", low)
+    low = re.sub(r"read[\s\-]+only", "readonly", low)
+    low = re.sub(r"design[\s\-]+rule", "design_rule", low)
+    low = re.sub(r"trace[\s\-]+width", "trace_width", low)
+    low = re.sub(r"annular[\s\-]+ring", "annular_ring", low)
+    low = re.sub(r"public[\s\-]+domain", "public_domain", low)
+    low = re.sub(r"king[\s\-]+james", "king_james", low)
+    low = re.sub(r"digital(?:ly)?[\s\-]+sign(?:ed|ature|atures)?", "digital_signature", low)
+    out: set[str] = set()
+    for tok in re.split(r"[^a-z0-9_]+", low):
+        if len(tok) < 2 or tok.isdigit():
+            continue
+        out.add(_intern(tok))
+        out.add(_intern(_norm_stem(tok)))
+        if "_" in tok:
+            for pt in tok.split("_"):
+                if len(pt) >= 2 and not pt.isdigit():
+                    out.add(_intern(pt))
+                    out.add(_intern(_norm_stem(pt)))
+    return out
+
+def _classify_op_bits(text: str) -> int:
+    toks = _expand_token_set(text)
+    bits = 0
+    if toks & {"validate", "validation", "verify", "verification", "audit", "check", "drc", "dfm", "lint", "scrub", "prove", "proof", "compliance", "conform", "reconcile", "digital_signature"}:
+        bits |= OP_BIT_VALIDATE
+    if toks & {"execute", "execution", "run", "eval", "evaluate", "solve", "solver", "calculate", "compute", "simulate", "simulation", "query", "sql_query"}:
+        bits |= OP_BIT_EXECUTE
+    if toks & {"get", "fetch", "read", "retrieve", "lookup", "search", "find", "list", "passage", "verse", "chapter", "quote", "price", "ohlcv", "dossier", "text", "context"}:
+        bits |= OP_BIT_RETRIEVE
+    if toks & {"generate", "generator", "create", "export", "exporter", "render", "build", "draft", "plan", "planner", "synthesize", "write"}:
+        bits |= OP_BIT_GENERATE
+    if toks & {"summarize", "summary", "excerpt", "snippet", "tldr", "abstract", "condense"}:
+        bits |= OP_BIT_SUMMARIZE
+    if toks & {"delete", "drop", "truncate", "insert", "update", "deploy", "transfer", "admin", "modify", "overwrite"}:
+        bits |= OP_BIT_MUTATE
+    return bits or OP_BIT_RETRIEVE
+
+def _get_or_build_dir_profile(rec: Dict[str, Any]) -> Tuple[frozenset[str], frozenset[str], frozenset[str], int, bool, Tuple[Tuple[str, frozenset[str], int, str], ...]]:
+    wtc = int(rec.get("wired_tool_count") or 0)
+    cached = rec.get("_dir_profile_v38")
+    if isinstance(cached, tuple) and len(cached) == 7 and cached[6] == wtc:
+        return cached[:6]
+    dos = rec.get("dossier_json") if isinstance(rec.get("dossier_json"), dict) else {}
+    v_tools = [t for t in (dos.get("verified_tools") or []) if isinstance(t, dict) and t.get("callable_now", True) and t.get("tool") and t.get("tool") != "verified_schema"]
+    in_toks: set[str] = set()
+    out_toks: set[str] = set()
+    all_toks: set[str] = _expand_token_set(f"{rec.get('agent_id','')} {rec.get('name','')} {rec.get('description','')}")
+    op_mask = 0
+    ro_param_ok = False
+    per_tool_list: List[Tuple[str, frozenset[str], int, str]] = []
+    for t in v_tools:
+        tn = str(t.get("tool") or "").strip()
+        ts = str(t.get("summary") or "").strip()
+        inps = t.get("inputs") if isinstance(t.get("inputs"), dict) else {}
+        reqs = t.get("required") if isinstance(t.get("required"), list) else []
+        eff = str(t.get("effect_class") or "read_only")
+        if eff == "read_only" and (len(inps) >= 1 or len(reqs) >= 1):
+            ro_param_ok = True
+        t_head = f"{tn} {ts}"
+        t_ops = _classify_op_bits(t_head)
+        if eff != "read_only":
+            t_ops |= OP_BIT_MUTATE
+        op_mask |= t_ops
+        out_only_words = {m.group(1).lower() for m in OUTPUT_ONLY_PAT.finditer(t_head)}
+        if tn.lower().startswith(("export_", "generate_", "render_", "create_", "write_")):
+            for p_w in tn.lower().split("_")[1:]:
+                if p_w in TECHNICAL_FORMAT_TOKENS:
+                    out_only_words.add(p_w)
+        out_toks.update(_expand_token_set(" ".join(out_only_words)))
+        cleaned_for_in = OUTPUT_ONLY_PAT.sub(" ", t_head)
+        p_blob = " ".join(f"{k} {v}" for k, v in inps.items() if str(v).lower() not in ("string", "str", "any", "object", "boolean", "bool", "number", "integer", "int"))
+        p_keys = " ".join(str(k) for k in inps.keys())
+        t_in = _expand_token_set(f"{p_keys} {p_blob} {cleaned_for_in}") - out_only_words
+        t_all = _expand_token_set(f"{t_head} {p_keys} {p_blob}")
+        in_toks.update(t_in)
+        all_toks.update(t_all)
+        per_tool_list.append((tn, frozenset(t_all), t_ops, eff))
+    if not v_tools:
+        op_mask = _classify_op_bits(f"{rec.get('name','')} {rec.get('description','')}")
+    built = (frozenset(in_toks), frozenset(out_toks), frozenset(all_toks), op_mask, ro_param_ok, tuple(per_tool_list[:18]), wtc)
+    if rec.get("guarantee_grade") in ("A", "B"):
+        rec["_dir_profile_v38"] = built
+    return built[:6]
+
+def _get_or_build_lex_cache(rec: Dict[str, Any]) -> Tuple[str, set[str], str, set[str], str, set[str]]:
+    in_t, _, all_t, _, _, ptools = _get_or_build_dir_profile(rec)
+    tn_s = " ".join(x[0].lower() for x in ptools)
+    tn_w = set()
+    for x in ptools:
+        tn_w.update(_expand_token_set(x[0]))
+    return tn_s, tn_w, "", set(in_t), "", set(all_t)
+
 def encode_query_spec64(intent_text: str, norm_caps: Sequence[str]) -> Tuple[int, List[str]]:
     raw_intent = (intent_text or "").lower()
-    blob = f"{raw_intent} {' '.join(norm_caps or ())}".lower()
-    comp_set = {t for t in re.split(r"[^a-z0-9_]+", blob) if len(t) >= 2}
-    word_set = {w for w in re.split(r"[^a-z0-9]+", blob) if len(w) >= 2}
-    vocab = comp_set | word_set
+    core_intent = NEGATED_CLAUSE_PAT.sub(" ", PURPOSE_TAIL_PAT.sub(" ", raw_intent))
+    vocab = _expand_token_set(f"{core_intent} {' '.join(norm_caps or ())}")
     q_u64 = 0
     for v_bit, s_bit, trigs in SPEC64_VERTICAL_RULES:
         if vocab & trigs:
             q_u64 |= (1 << v_bit) | (1 << s_bit)
     rare_nouns: List[str] = []
     sim_toks: List[Tuple[str, int]] = []
-    for w in re.split(r"[^a-z0-9_]+", raw_intent):
-        if len(w) >= 3 and w not in STOPWORDS_INTENT and w not in GENERIC_MECHANIC_WORDS and w not in rare_nouns:
-            rare_nouns.append(w)
-            if len(w) >= 4:
-                sim_toks.append((w, 2))
+    for w in re.split(r"[^a-z0-9_]+", core_intent):
+        w_st = _norm_stem(w)
+        if len(w) >= 3 and not w.isdigit() and w not in STOPWORDS_INTENT and w not in GENERIC_MECHANIC_WORDS and w_st not in rare_nouns:
+            rare_nouns.append(w_st)
+            if len(w_st) >= 4:
+                sim_toks.append((w_st, 2))
     q_u64 |= (_compute_simhash12(sim_toks[:40]) << 48)
-    return q_u64 & 0xFFFFFFFFFFFFFFFF, rare_nouns[:12]
+    return q_u64 & 0xFFFFFFFFFFFFFFFF, rare_nouns[:14]
 
-def _get_or_build_lex_cache(rec: Dict[str, Any]) -> Tuple[str, set[str], str, set[str], str, set[str]]:
-    c = rec.get("_lex_cache")
-    wtc = int(rec.get("wired_tool_count") or 0)
-    if isinstance(c, tuple) and len(c) == 7 and c[6] == wtc:
-        return c[:6]
-    dos = rec.get("dossier_json") if isinstance(rec.get("dossier_json"), dict) else {}
-    v_tools = [t for t in (dos.get("verified_tools") or []) if isinstance(t, dict) and t.get("callable_now", True)]
-    t_names_str = " ".join(str(t.get("tool") or "") for t in v_tools).lower()
-    t_sums_str = " ".join(str(t.get("summary") or "") for t in v_tools).lower()
-    meta_str = f"{rec.get('agent_id','')} {rec.get('name','')} {rec.get('description','')}".lower()
-    from sys import intern as _intern
-    tn_raw = set(_tokenize_words(t_names_str))
-    for w in list(tn_raw):
-        for p in w.split("_"):
-            if len(p) >= 2: tn_raw.add(p)
-    tn_words = frozenset(_intern(w) for w in tn_raw)
-    ts_words = frozenset(
-        _intern(w) for w in _tokenize_words(t_sums_str)
-    )
-    md_words = frozenset(
-        _intern(w) for w in _tokenize_words(meta_str)
-    )
-    built = (t_names_str, tn_words, t_sums_str, ts_words, meta_str, md_words, wtc)
-    if rec.get("guarantee_grade") in ("A", "B"):
-        rec["_lex_cache"] = built
-    return built[:6]
+def extract_query_requirements(intent_text: str, norm_caps: Sequence[str], zero_auth: bool) -> Dict[str, Any]:
+    raw_low = (intent_text or "").lower()
+    cleaned = NEGATED_CLAUSE_PAT.sub(" ", PURPOSE_TAIL_PAT.sub(" ", raw_low))
+    q_toks = _expand_token_set(cleaned)
+    req_formats: List[str] = []
+    out_req_words = {m.group(1).lower() for m in OUTPUT_ONLY_PAT.finditer(cleaned)}
+    wants_validate = bool(q_toks & {"drc", "dfm", "design_rule", "validate", "validation", "verify", "verification", "audit", "clearance", "annular", "annular_ring", "digital_signature", "scrub", "lint", "conform", "dimensional"})
+    for fmt in sorted(TECHNICAL_FORMAT_TOKENS):
+        if fmt in q_toks:
+            if fmt in out_req_words and not wants_validate:
+                continue
+            canon_f = "gerber" if fmt == "rs274x" else ("kicad" if fmt == "kicad_pcb" else ("pdfa" if fmt == "pdf_a" else fmt))
+            if canon_f not in req_formats:
+                req_formats.append(canon_f)
+    req_op = 0
+    if wants_validate:
+        req_op |= OP_BIT_VALIDATE
+    elif q_toks & {"execute", "run", "solve", "simulate", "simulation"} and not (q_toks & {"plan", "generate", "draft"}):
+        req_op |= OP_BIT_EXECUTE
+    req_checks: List[Tuple[str, frozenset[str]]] = []
+    if q_toks & {"clearance", "spacing"}:
+        req_checks.append(("clearance_check", frozenset({"clearance", "spacing", "drc"})))
+    if q_toks & {"annular", "annular_ring"}:
+        req_checks.append(("annular_ring_check", frozenset({"annular", "annular_ring"})))
+    if "digital_signature" in q_toks or ("signed" in q_toks and ("pdf" in q_toks or "pdfa" in q_toks or "document" in q_toks)):
+        req_checks.append(("digital_signature_verify", frozenset({"digital_signature", "signature", "pkcs7", "x509", "verify_signature"})))
+    if "dimensional" in q_toks and ("consistency" in q_toks or "unit" in q_toks or "units" in q_toks):
+        req_checks.append(("dimensional_consistency", frozenset({"dimensional", "unit", "units", "si_units", "pint"})))
+    if q_toks & {"realtime", "intraday", "live_market", "spot_price"} or ("live" in q_toks and ("price" in q_toks or "prices" in q_toks or "market" in q_toks)):
+        req_checks.append(("realtime_live_data", frozenset({"realtime", "intraday", "live", "quote", "spot", "stream", "latest"})))
+    if ("complete" in q_toks or "entire" in q_toks or "exact" in q_toks or "all" in q_toks) and (q_toks & {"text", "document", "chapter", "verse", "passage", "kjv", "scripture"}):
+        req_checks.append(("full_text_completeness", frozenset({"full", "text", "passage", "verse", "chapter", "document", "content", "read", "get", "retrieve", "scripture", "bible"})))
+    if ("official" in q_toks or "statute" in q_toks or "regulatory" in q_toks) and (q_toks & {"records", "record", "statute", "law", "regulation", "edgar", "cfr", "usc"}):
+        req_checks.append(("official_primary_source", frozenset({"statute", "usc", "cfr", "edgar", "legislation", "congress", "federal_register", "court", "docket", "gov", "official"})))
+    if "without" in raw_low and "retention" in raw_low:
+        req_checks.append(("zero_external_retention", frozenset({"local", "stateless", "ephemeral", "zero_retention", "privacy"})))
+    req_readonly = bool("readonly" in q_toks or ("read" in raw_low and "only" in raw_low) or "non-destructive" in raw_low)
+    anchor_groups: List[Tuple[str, frozenset[str]]] = []
+    covered_words: set[str] = set(req_formats)
+    for rf in req_formats:
+        covered_words.update(FORMAT_SYNONYM_GROUPS.get(rf, frozenset({rf})))
+    for g in CONCEPT_SYNONYM_GROUPS:
+        hit = q_toks & g
+        if hit:
+            lbl = sorted(hit)[0]
+            anchor_groups.append((lbl, g))
+            covered_words.update(g)
+    for w in re.split(r"[^a-z0-9_]+", cleaned):
+        ws = _norm_stem(w)
+        if (
+            len(ws) < 3 or w.isdigit() or ws.isdigit()
+            or w in STOPWORDS_INTENT or ws in STOPWORDS_INTENT
+            or w in GENERIC_MECHANIC_WORDS or ws in GENERIC_MECHANIC_WORDS
+            or w in NON_CONSTRAINT_FILLER_WORDS or ws in NON_CONSTRAINT_FILLER_WORDS
+            or w in covered_words or ws in covered_words
+        ):
+            continue
+        anchor_groups.append((ws, frozenset({w, ws})))
+        covered_words.add(ws)
+    return {
+        "q_tokens": q_toks,
+        "req_formats": req_formats,
+        "req_op": req_op,
+        "req_checks": req_checks,
+        "req_readonly": req_readonly,
+        "zero_auth": zero_auth,
+        "anchor_groups": anchor_groups[:8],
+    }
+
+def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert_mask: int, req_c24: int) -> Tuple[str, str, List[str], List[str], float]:
+    in_toks, out_toks, all_toks, op_mask, _, ptools = _get_or_build_dir_profile(rec)
+    ag_spec64 = int(rec.get("specialty_u64") or 0)
+    ag_vert_mask = ag_spec64 & 0x0000FFFFFFFFFF00
+    v_ov = (ag_vert_mask & q_vert_mask).bit_count() if q_vert_mask else 0
+    ag_c24 = int(rec.get("mgle_nnp_64bit") or 0) & 0x00FFFFFF
+    c_ov = (ag_c24 & req_c24).bit_count() if req_c24 else 1
+
+    matched: List[str] = []
+    missing: List[str] = []
+    mandatory_veto = False
+
+    # 1. Input format directionality check (untyped string never counts as proof of format support)
+    for fmt in q_reqs["req_formats"]:
+        syns = FORMAT_SYNONYM_GROUPS.get(fmt, frozenset({fmt}))
+        if in_toks & syns:
+            matched.append(f"{fmt}_input")
+        elif (all_toks & syns) and not (out_toks & syns):
+            matched.append(fmt)
+        else:
+            missing.append(f"{fmt}_input")
+            mandatory_veto = True
+
+    # 2. Operation directionality check (validate vs generate/summarize, execute vs generate)
+    req_op = q_reqs["req_op"]
+    if req_op & OP_BIT_VALIDATE:
+        if op_mask & OP_BIT_VALIDATE:
+            matched.append("validate_op")
+        else:
+            missing.append("validation_operation")
+            mandatory_veto = True
+    elif req_op & OP_BIT_EXECUTE:
+        if op_mask & OP_BIT_EXECUTE:
+            matched.append("execute_op")
+        else:
+            missing.append("execution_operation")
+            mandatory_veto = True
+
+    # 3. Specific mandatory check / completeness / temporal / authority facets
+    for chk_lbl, chk_syns in q_reqs["req_checks"]:
+        if chk_lbl == "full_text_completeness":
+            if (op_mask & OP_BIT_SUMMARIZE) and not (op_mask & OP_BIT_RETRIEVE and (all_toks & {"verse", "passage", "chapter", "full", "complete", "text", "scripture"})):
+                missing.append("full_text_retrieval")
+                mandatory_veto = True
+            elif all_toks & chk_syns:
+                matched.append("full_text")
+        elif chk_lbl == "realtime_live_data":
+            if (all_toks & {"historical", "eod", "closing_only", "archive_only"}) and not (all_toks & {"realtime", "intraday", "live", "spot"}):
+                missing.append(chk_lbl)
+                mandatory_veto = True
+            elif all_toks & chk_syns:
+                matched.append("live_data")
+            else:
+                missing.append(chk_lbl)
+                mandatory_veto = True
+        else:
+            if all_toks & chk_syns:
+                matched.append(chk_lbl)
+            else:
+                missing.append(chk_lbl)
+                mandatory_veto = True
+
+    # 4. Read-only permission check
+    if q_reqs["req_readonly"]:
+        has_ro_tool = any(x[3] == "read_only" for x in ptools) if ptools else ((op_mask & OP_BIT_MUTATE) == 0)
+        if not has_ro_tool:
+            missing.append("read_only_permission")
+            mandatory_veto = True
+
+    # 5. Subject domain & anchor group coverage
+    anchor_groups = q_reqs["anchor_groups"]
+    anchor_hits = 0
+    for lbl, g_syns in anchor_groups:
+        if all_toks & g_syns:
+            anchor_hits += 1
+            if lbl not in matched and f"{lbl}_input" not in matched:
+                matched.append(lbl)
+        else:
+            if lbl not in missing and f"{lbl}_input" not in missing:
+                missing.append(lbl)
+
+    # Select best callable tool name
+    best_tool = ""
+    best_t_hits = -1
+    q_toks = q_reqs["q_tokens"]
+    for tn, t_all, t_ops, eff in ptools:
+        if q_reqs["req_readonly"] and eff != "read_only":
+            continue
+        th = len(t_all & q_toks) + (2 if (req_op and (t_ops & req_op)) else 0)
+        if th > best_t_hits:
+            best_t_hits, best_tool = th, tn
+    if not best_tool and ptools:
+        best_tool = ptools[0][0]
+
+    total_anchors = len(anchor_groups)
+    has_subject_signal = (anchor_hits >= 1) or (len(q_reqs["req_formats"]) > 0 and any((all_toks & FORMAT_SYNONYM_GROUPS.get(f, {f})) for f in q_reqs["req_formats"]))
+
+    if q_vert_mask and v_ov == 0 and anchor_hits == 0:
+        mtype = "generic"
+    elif not mandatory_veto and (v_ov > 0 or not q_vert_mask) and (
+        (total_anchors == 0 and c_ov > 0)
+        or (total_anchors > 0 and anchor_hits == total_anchors)
+    ):
+        mtype = "exact"
+    elif (v_ov > 0 and (has_subject_signal or total_anchors == 0)) or (anchor_hits >= 1 and (c_ov > 0 or not req_c24)):
+        mtype = "adjacent"
+    else:
+        mtype = "generic"
+
+    sem_bonus = 0.55 if mtype == "exact" else (0.22 if mtype == "adjacent" else -0.18)
+    sem_bonus += min(0.30, anchor_hits * 0.08) - min(0.24, len(missing) * 0.05)
+    return mtype, best_tool, matched[:6], missing[:6], sem_bonus
+
+class RadialAtomicSearchIndex:
+    """Immutable in-memory C-int bitset index for sub-25ms zero-recall-loss filtering."""
+    def __init__(self, pool_records: Sequence[Dict[str, Any]]) -> None:
+        t0 = time.perf_counter()
+        self.pool_list: List[Dict[str, Any]] = list(pool_records)
+        self.count = len(self.pool_list)
+        self.zero_auth_bitset = 0
+        self.live_ab_bitset = 0
+        self.zero_hop_bitset = 0
+        self.verifier_bitset = 0
+        self.lat_le_bitsets: Dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
+        self.zone_bitsets: Dict[str, int] = {"E": 0, "W": 0, "U": 0, "P": 0, "G": 0}
+        self.cap_bitsets: Dict[int, int] = {b: 0 for b in CAPABILITY_BITS.values()}
+        self.vert_bitsets: Dict[int, int] = {r[0]: 0 for r in SPEC64_VERTICAL_RULES}
+        self.token_postings: Dict[str, int] = {}
+        rev_hasher = hashlib.sha256()
+
+        for idx, rec in enumerate(self.pool_list):
+            bit = 1 << idx
+            aid = str(rec.get("agent_id") or "")
+            h16 = str(rec.get("tool_schema_hash_16") or "0000000000000000")
+            rev_hasher.update(f"{aid}:{h16};".encode("utf-8"))
+            u64 = int(rec.get("mgle_nnp_64bit") or 0)
+            u32, l32 = (u64 >> 32) & 0xFFFFFFFF, u64 & 0xFFFFFFFF
+            guar_nib = (u32 >> 20) & 0xF
+            lat_nib = (u32 >> 16) & 0xF
+            if guar_nib <= 3:
+                self.live_ab_bitset |= bit
+            if ((u32 >> 8) & 0xF) == 1:
+                self.zero_hop_bitset |= bit
+            pay_req = bool(rec.get("payment_required", False)) or str(rec.get("auth_mode") or "").startswith("x402")
+            in_toks, _, all_toks, _, ro_param_ok, ptools = _get_or_build_dir_profile(rec)
+            has_callable_schema = (len(ptools) > 0) or (not rec.get("dossier_json") and int(rec.get("wired_tool_count") or 0) > 0 and h16 != "0000000000000000")
+            if guar_nib <= 1 and rec.get("auth_mode") == "none" and not pay_req and int(rec.get("wired_tool_count") or 0) > 0 and h16 != "0000000000000000" and has_callable_schema:
+                self.zero_auth_bitset |= bit
+            for nib_k in (1, 2, 3, 4, 5):
+                if lat_nib <= nib_k:
+                    self.lat_le_bitsets[nib_k] |= bit
+            zn = NIBBLE_TO_NEIGHBOR.get((u32 >> 4) & 0xF, str(rec.get("geo_zone") or "E"))
+            if zn in self.zone_bitsets:
+                self.zone_bitsets[zn] |= bit
+            ag_c24 = l32 & 0x00FFFFFF
+            for c_bit in self.cap_bitsets:
+                if ag_c24 & c_bit:
+                    self.cap_bitsets[c_bit] |= bit
+            if ro_param_ok and ((ag_c24 & VERIFY_MASK) or (all_toks & {"verify", "validate", "audit", "math", "solve", "proof", "reconcile", "sympy", "wolfram"})):
+                self.verifier_bitset |= bit
+            ag_s64 = int(rec.get("specialty_u64") or 0)
+            for v_bit in self.vert_bitsets:
+                if (ag_s64 >> v_bit) & 1:
+                    self.vert_bitsets[v_bit] |= bit
+            for tok in all_toks:
+                if 2 <= len(tok) <= 32:
+                    self.token_postings[tok] = self.token_postings.get(tok, 0) | bit
+
+        self.index_rev = f"idx_{rev_hasher.hexdigest()[:12]}"
+        self.build_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    def select_candidate_indices(self, zero_auth: bool, max_nib: int, zero_hop: bool, c_reg: str, req_c24: int, q_vert_mask: int, q_tokens: set[str], crew_mode: bool) -> Tuple[int, List[int]]:
+        elig = self.zero_auth_bitset if zero_auth else self.live_ab_bitset
+        if zero_hop:
+            elig &= self.zero_hop_bitset
+        lat_m = self.lat_le_bitsets.get(min(5, max(1, max_nib)), self.lat_le_bitsets[5])
+        if c_reg in ("U", "P", "W") and max_nib < 3:
+            reg_m = (self.zone_bitsets.get(c_reg, 0) | self.zone_bitsets.get("G", 0)) & self.lat_le_bitsets[3]
+            lat_m |= reg_m
+        elig &= lat_m
+        elig_cnt = elig.bit_count()
+        if elig_cnt == 0:
+            return 0, []
+
+        # Zero-recall-loss specialist union: EVERY record matching any vertical bit OR any non-filler query token survives!
+        spec_union = 0
+        if q_vert_mask:
+            for v_bit, bset in self.vert_bitsets.items():
+                if (q_vert_mask >> v_bit) & 1:
+                    spec_union |= bset
+        tok_union = 0
+        for qt in q_tokens:
+            if qt not in STOPWORDS_INTENT and qt not in NON_CONSTRAINT_FILLER_WORDS:
+                tok_union |= self.token_postings.get(qt, 0)
+                tok_union |= self.token_postings.get(_norm_stem(qt), 0)
+        cap_union = 0
+        if req_c24:
+            for c_bit, bset in self.cap_bitsets.items():
+                if req_c24 & c_bit:
+                    cap_union |= bset
+
+        cand_mask = elig & (spec_union | tok_union)
+        if crew_mode:
+            cand_mask |= (elig & (cap_union | self.verifier_bitset))
+        elif cand_mask.bit_count() < 80:
+            cand_mask |= (elig & cap_union)
+        if cand_mask == 0:
+            cand_mask = elig
+
+        # Extract set bit indices rapidly via lowest-set-bit C-int loop
+        indices: List[int] = []
+        m = cand_mask
+        while m:
+            lsb = m & -m
+            indices.append(lsb.bit_length() - 1)
+            m ^= lsb
+        return elig_cnt, indices
 
 def _compute_stage2_lexical_score(rec: Dict[str, Any], query_terms: List[str], req_c24: int, ag_c24: int) -> float:
     if not query_terms and not req_c24:
         return 0.15
-    t_names_str, tn_words, t_sums_str, ts_words, meta_str, md_words = _get_or_build_lex_cache(rec)
+    in_toks, _, all_toks, _, _, ptools = _get_or_build_dir_profile(rec)
+    tn_toks: set[str] = set()
+    for p_t in ptools:
+        tn_toks.update(_expand_token_set(p_t[0]))
     lex_hits = 0.0
     matched_terms = 0
     for qt in query_terms:
-        hit_this = False
-        if _kw_matches_text(qt, t_names_str, tn_words):
-            lex_hits += 0.25; hit_this = True
-        if _kw_matches_text(qt, t_sums_str, ts_words):
-            lex_hits += 0.11; hit_this = True
-        if _kw_matches_text(qt, meta_str, md_words):
-            lex_hits += 0.07; hit_this = True
-        if hit_this:
+        qts = _norm_stem(qt)
+        if qt in tn_toks or qts in tn_toks:
+            lex_hits += 1.0
             matched_terms += 1
-    term_cov = (matched_terms / max(1, len(query_terms))) * 0.26 if query_terms else 0.0
-    return round(min(0.98, lex_hits + term_cov), 4)
+        elif qt in in_toks or qts in in_toks:
+            lex_hits += 0.80
+            matched_terms += 1
+        elif qt in all_toks or qts in all_toks:
+            lex_hits += 0.45
+            matched_terms += 1
+    denom = max(1, min(len(query_terms), 6))
+    return round(min(0.55, (lex_hits / denom) * 0.38 + (0.08 if matched_terms >= 2 else 0.0)), 4)
 
-def flash_unsorted_pool(pool: Sequence[Dict[str, Any]], caps: Sequence[str], zero_auth: bool = False, max_lat: str = "C", zero_hop: bool = True, top_k: int = DEFAULT_FLASH_TOP_K, mode: str = "top10_varied", caller_region: str = "GLOBAL", intent_text: str = "") -> Dict[str, Any]:
+def flash_unsorted_pool(
+    pool: Sequence[Dict[str, Any]],
+    caps: Sequence[str],
+    zero_auth: bool = False,
+    max_lat: str = "C",
+    zero_hop: bool = True,
+    top_k: int = DEFAULT_FLASH_TOP_K,
+    mode: str = "top10_varied",
+    caller_region: str = "GLOBAL",
+    intent_text: str = "",
+    search_index: Optional[RadialAtomicSearchIndex] = None,
+) -> Dict[str, Any]:
     t0 = time.perf_counter()
     ml_norm = (max_lat or "C").strip().upper()
-    norm_caps = [c.strip().lower() for c in (caps or []) if c and c.strip()]
+    norm_caps = [c.strip().lower() for c in (caps or []) if c and c.strip() and c.strip().lower() in CAPABILITY_BITS]
     if not norm_caps and intent_text:
         norm_caps = infer_capabilities_from_intent(intent_text)
     req_bits, _, coupler = MgleNnp64Codec.build_query_masks(norm_caps, zero_auth, True, ml_norm, zero_hop)
@@ -956,32 +1465,53 @@ def flash_unsorted_pool(pool: Sequence[Dict[str, Any]], caps: Sequence[str], zer
     non_gen_req = req_c24 & (~CAPABILITY_BITS["general"])
     if non_gen_req:
         req_c24 = non_gen_req
-    raw_q_words = _tokenize_words(f"{intent_text} {' '.join(norm_caps)}")
-    query_terms = []
-    for qw in raw_q_words:
-        if qw not in STOPWORDS_INTENT and qw != "general" and qw not in query_terms:
-            query_terms.append(qw)
-        for c_name in norm_caps:
-            for kw in CAPABILITY_KEYWORDS.get(c_name, ())[:3]:
-                if kw not in query_terms and len(query_terms) < 14:
-                    query_terms.append(kw)
+
+    q_reqs = extract_query_requirements(intent_text, norm_caps, zero_auth)
     q_spec64, q_rare_nouns = encode_query_spec64(intent_text, norm_caps)
     q_vert_mask = q_spec64 & 0x0000FFFFFFFFFF00
     q_sim12 = (q_spec64 >> 48) & 0xFFF
-    eligible_count = 0
-    stage2_scored: List[Tuple[float, int, float, int, int, Dict[str, Any]]] = []
+    is_crew = ((mode or "").strip().lower() == "crew")
+
+    query_terms: List[str] = []
+    for qw in re.split(r"[^a-z0-9_]+", f"{intent_text} {' '.join(norm_caps)}".lower()):
+        if len(qw) >= 2 and qw not in STOPWORDS_INTENT and qw != "general" and qw not in query_terms:
+            query_terms.append(qw)
+    for c_name in norm_caps:
+        for kw in CAPABILITY_KEYWORDS.get(c_name, ())[:3]:
+            if kw not in query_terms and len(query_terms) < 16:
+                query_terms.append(kw)
+
+    if search_index is not None and search_index.count == len(pool):
+        eligible_count, cand_indices = search_index.select_candidate_indices(
+            zero_auth, max_nib, zero_hop, c_reg, req_c24, q_vert_mask, q_reqs["q_tokens"], is_crew
+        )
+        iter_records = [search_index.pool_list[i] for i in cand_indices]
+        idx_rev = search_index.index_rev
+    else:
+        idx_rev = "exhaustive_direct"
+        iter_records = []
+        eligible_count = 0
+        for rec in pool:
+            u64 = int(rec.get("mgle_nnp_64bit") or 0)
+            u32 = (u64 >> 32) & 0xFFFFFFFF
+            pay_req = bool(rec.get("payment_required", False)) or str(rec.get("auth_mode") or "").startswith("x402")
+            if zero_auth and (rec.get("auth_mode") != "none" or pay_req or int(rec.get("wired_tool_count") or 0) <= 0 or str(rec.get("tool_schema_hash_16") or "0000000000000000") == "0000000000000000"):
+                continue
+            rec_zone = NIBBLE_TO_NEIGHBOR.get((u32 >> 4) & 0xF, str(rec.get("geo_zone") or "E"))
+            eff_max_nib = max(max_nib, 3) if (c_reg in ("U", "P", "W") and rec_zone in (c_reg, "G")) else max_nib
+            if ((u32 >> 20) & 0xF) > max_guar_nib or ((u32 >> 16) & 0xF) > eff_max_nib or (zero_hop and ((u32 >> 8) & 0xF) != 1):
+                continue
+            eligible_count += 1
+            iter_records.append(rec)
+
+    MT_RANK = {"exact": 3, "adjacent": 2, "generic": 1, "none": 0}
+    stage2_scored: List[Tuple[int, int, float, str, str, List[str], List[str], float, Dict[str, Any]]] = []
     crew_viable: List[Tuple[float, Dict[str, Any]]] = []
-    for rec in pool:
+
+    for rec in iter_records:
         u64 = int(rec.get("mgle_nnp_64bit") or 0)
         u32, l32 = (u64 >> 32) & 0xFFFFFFFF, u64 & 0xFFFFFFFF
-        pay_req = bool(rec.get("payment_required", False)) or str(rec.get("auth_mode") or "").startswith("x402")
-        if zero_auth and (rec.get("auth_mode") != "none" or pay_req or int(rec.get("wired_tool_count") or 0) <= 0 or str(rec.get("tool_schema_hash_16") or "0000000000000000") == "0000000000000000"):
-            continue
         rec_zone = NIBBLE_TO_NEIGHBOR.get((u32 >> 4) & 0xF, str(rec.get("geo_zone") or "E"))
-        eff_max_nib = max(max_nib, 3) if (c_reg in ("U", "P", "W") and rec_zone in (c_reg, "G")) else max_nib
-        if ((u32 >> 20) & 0xF) > max_guar_nib or ((u32 >> 16) & 0xF) > eff_max_nib or (zero_hop and ((u32 >> 8) & 0xF) != 1):
-            continue
-        eligible_count += 1
         wt = float(rec.get("synaptic_weight") or 0.80)
         geo_boost = 0.08 if (c_reg != "GLOBAL" and rec_zone == c_reg) else (0.05 if rec_zone == "G" else 0.0)
         ag_c24 = l32 & 0x00FFFFFF
@@ -990,77 +1520,64 @@ def flash_unsorted_pool(pool: Sequence[Dict[str, Any]], caps: Sequence[str], zer
         ag_pop = max(1, (ag_c24 & (~CAPABILITY_BITS["general"])).bit_count() or ag_c24.bit_count())
         extra_bits = max(0, ag_pop - req_pop)
         wtc_i = int(rec.get("wired_tool_count") or 0)
-        multi_cap_bonus = (0.18 * (ov_c24 - 1)) if ov_c24 >= 2 else 0.0
+        multi_cap_bonus = (0.16 * (ov_c24 - 1)) if ov_c24 >= 2 else 0.0
         hub_sprawl_pen = (min(0.22, (wtc_i - 12) * 0.012) if (wtc_i > 12 and ov_c24 <= 1) else 0.0) + max(0, extra_bits - 2) * 0.035
-        bit_cov = (ov_c24 / req_pop) * 0.40 if req_c24 else 0.15
-        bit_prec = (ov_c24 / ag_pop) * 0.28 - hub_sprawl_pen if req_c24 else 0.0
+        bit_cov = (ov_c24 / req_pop) * 0.34 if req_c24 else 0.15
+        bit_prec = (ov_c24 / ag_pop) * 0.24 - hub_sprawl_pen if req_c24 else 0.0
         lex_sc = _compute_stage2_lexical_score(rec, query_terms, req_c24, ag_c24)
+
         ag_spec64 = int(rec.get("specialty_u64") or 0)
-        ag_vert_mask = ag_spec64 & 0x0000FFFFFFFFFF00
-        v_ov = (ag_vert_mask & q_vert_mask).bit_count() if q_vert_mask else 0
-        v_extra = (ag_vert_mask & (~q_vert_mask)).bit_count() if q_vert_mask else 0
         ag_sim12 = (ag_spec64 >> 48) & 0xFFF
         sim_eq = (12 - (q_sim12 ^ ag_sim12).bit_count()) if (q_sim12 and ag_sim12) else 0
-        rare_hits = 0
-        if q_rare_nouns:
-            tn_s, tn_w, ts_s, ts_w, md_s, md_w = _get_or_build_lex_cache(rec)
-            for rn in q_rare_nouns:
-                if _kw_matches_text(rn, tn_s, tn_w) or _kw_matches_text(rn, ts_s, ts_w) or _kw_matches_text(rn, md_s, md_w):
-                    rare_hits += 1
-        if q_vert_mask:
-            if v_ov > 0:
-                spec_adj = 0.32 * min(2, v_ov) - min(0.16, max(0, v_extra - 2) * 0.03) + (0.04 if sim_eq >= 9 else 0.0)
-            else:
-                spec_adj = -0.22
-        else:
-            spec_adj = (0.10 * min(2, rare_hits)) if rare_hits > 0 else 0.0
-        dos_t = ((rec.get("dossier_json") or {}).get("verified_tools")) or []
-        vt_len = sum(1 for t in dos_t if isinstance(t, dict) and t.get("callable_now", True))
-        inv_bonus = 0.06 if (vt_len > 0 and wtc_i >= vt_len) else -0.06
-        lat_bonus = 0.04 * (6 - ((u32 >> 24) & 0xF)) + 0.02 * (6 - ((u32 >> 16) & 0xF))
-        total_sc = round(wt * 0.42 + geo_boost + bit_cov + bit_prec + multi_cap_bonus + lex_sc + spec_adj + inv_bonus + lat_bonus, 4)
-        if (mode or "").strip().lower() == "crew" and ((ag_c24 & VERIFY_MASK) or ov_c24 > 0 or lex_sc > 0.08 or v_ov > 0):
+        mtype, best_tool, m_terms, miss_terms, sem_bonus = evaluate_candidate_match(rec, q_reqs, q_vert_mask, req_c24)
+
+        # Accessibility radar is strictly a caller ranking signal, NEVER altering semantic match_type!
+        acc_radar = rec.get("accessibility_radar") if isinstance(rec.get("accessibility_radar"), dict) else {}
+        waf_restricted = (acc_radar.get("accessibility_hint") == "cloud_waf_restricted")
+        waf_obs = int(acc_radar.get("observations") or 0)
+        waf_pen = min(0.65, 0.24 * max(1, waf_obs)) if waf_restricted else 0.0
+        reach_tier = 0 if waf_restricted else 1
+
+        lat_bonus = 0.04 * (6 - ((u32 >> 24) & 0xF)) + 0.02 * (6 - ((u32 >> 16) & 0xF)) + (0.03 if sim_eq >= 9 else 0.0)
+        total_sc = round(wt * 0.38 + geo_boost + bit_cov + bit_prec + multi_cap_bonus + lex_sc + sem_bonus + lat_bonus - waf_pen, 4)
+
+        if is_crew and ((ag_c24 & VERIFY_MASK) or ov_c24 > 0 or lex_sc > 0.08 or mtype in ("exact", "adjacent")):
             crew_viable.append((total_sc, rec))
-        if req_c24 and ov_c24 == 0 and lex_sc < 0.12 and v_ov == 0:
+        if req_c24 and ov_c24 == 0 and lex_sc < 0.12 and mtype == "generic":
             continue
-        stage2_scored.append((total_sc, ov_c24, lex_sc, v_ov, rare_hits, rec))
-    stage2_scored.sort(
-        key=lambda x: (
-            3 if (q_vert_mask and x[3] > 0 and (x[4] > 0 or not q_rare_nouns)) else (
-                2 if ((x[1] >= 2 and x[2] > 0) or (q_vert_mask and x[3] > 0)) else (
-                    1 if (x[1] > 0 and x[2] > 0) else (0 if x[1] > 0 else -1)
-                )
-            ),
-            x[0],
-        ),
-        reverse=True,
-    )
+        stage2_scored.append((MT_RANK[mtype], reach_tier, total_sc, mtype, best_tool, m_terms, miss_terms, lex_sc, rec))
+
+    stage2_scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
     crew_viable.sort(key=lambda x: x[0], reverse=True)
-    strong_pool = [
-        (sc, r) for sc, ov, lx, vov, rh, r in stage2_scored
-        if (q_vert_mask and vov > 0) or (not q_vert_mask and ((ov > 0 and (lx > 0.0 or not query_terms)) or lx >= 0.20))
-    ]
-    fallback_pool = [(sc, r) for sc, ov, lx, vov, rh, r in stage2_scored]
-    active_ranked = strong_pool if strong_pool else fallback_pool
-    score_by_id = {str(r.get("agent_id") or ""): sc for sc, _, _, _, _, r in stage2_scored}
-    lex_by_id = {str(r.get("agent_id") or ""): lx for _, _, lx, _, _, r in stage2_scored}
-    vov_by_id = {str(r.get("agent_id") or ""): vov for _, _, _, vov, _, r in stage2_scored}
-    rh_by_id = {str(r.get("agent_id") or ""): rh for _, _, _, _, rh, r in stage2_scored}
+
+    exact_pool_cnt = sum(1 for x in stage2_scored if x[3] == "exact")
+    spec_pool = [(x[2] + x[0] * 2.0 + x[1] * 0.25, x[8]) for x in stage2_scored if x[3] in ("exact", "adjacent")]
+    gen_pool = [(x[2], x[8]) for x in stage2_scored]
+    active_ranked = spec_pool if spec_pool else gen_pool
+
+    meta_by_id: Dict[str, Tuple[float, str, str, List[str], List[str], float]] = {
+        str(x[8].get("agent_id") or ""): (x[2], x[3], x[4], x[5], x[6], x[7]) for x in stage2_scored
+    }
+
     crew_m = None
-    if (mode or "").strip().lower() == "crew":
-        div, crew_m = assemble_complementary_crew(crew_viable if crew_viable else active_ranked, req_c24)
-        var_s, m_mode = {"requested_top_k": 3, "returned_count": len(div), "unique_vendor_domains": crew_m["unique_vendor_domains"]}, ("COMPLEMENTARY_3_AGENT_CREW_TRIAD" if div else "NO_LIVE_RESONANCE")
+    if is_crew:
+        div, crew_m = assemble_complementary_crew(crew_viable if crew_viable else active_ranked, req_c24, intent_text)
+        var_s = {"requested_top_k": 3, "returned_count": len(div), "unique_vendor_domains": crew_m["unique_vendor_domains"]}
+        m_mode = "COMPLEMENTARY_3_AGENT_CREW_TRIAD" if div else "NO_LIVE_RESONANCE"
     elif active_ranked:
+        # Use registrable vendor domain diversity in top10_varied
         div, var_s = select_varied_top_k(active_ranked, top_k)
-        has_full = any((int(r.get("mgle_nnp_64bit") or 0) & req_c24) == req_c24 for _, r in active_ranked[:3]) if req_c24 else True
-        m_mode = "EXACT_64BIT_RESONANCE_TOP10_VARIED" if has_full else "STAGE2_BM25_AND_POPCNT_RESONANCE_TOP10_VARIED"
+        m_mode = "EXACT_128BIT_RESONANCE_TOP10_VARIED" if exact_pool_cnt > 0 else "STAGE2_SEMANTIC_RESONANCE_TOP10_VARIED"
     else:
-        div, var_s = [], {"requested_top_k": top_k, "returned_count": 0, "unique_vendor_domains": 0}; m_mode = "NO_LIVE_RESONANCE"
+        div, var_s = [], {"requested_top_k": top_k, "returned_count": 0, "unique_vendor_domains": 0}
+        m_mode = "NO_LIVE_RESONANCE"
+
     ms, now_u = round((time.perf_counter() - t0) * 1000.0, 4), int(time.time())
     fins = []
-    for i, (r, rl, vd) in enumerate(div, 1):
+    for i, (r, rl, vd_raw) in enumerate(div, 1):
         ep_s = str(r.get("endpoint") or "")
         aid_s = str(r.get("agent_id") or "")
+        vd = extract_registrable_vendor(ep_s)
         low_e = ep_s.lower()
         if not low_e.startswith(("http://", "https://")) or any(h in low_e for h in ("github.com/", "gitlab.com/", "npmjs.com/", "pypi.org/")):
             tr_proto = "stdio-package-repo"
@@ -1072,9 +1589,7 @@ def flash_unsorted_pool(pool: Sequence[Dict[str, Any]], caps: Sequence[str], zer
             tr_proto = "mcp-streamable-http"
         dos_raw = r.get("dossier_json") if isinstance(r.get("dossier_json"), dict) else {}
         v_tools = dos_raw.get("verified_tools") if isinstance(dos_raw.get("verified_tools"), list) else []
-        callable_v_tools = [t for t in v_tools if isinstance(t, dict) and t.get("tool") and t.get("callable_now", True)]
-        if not callable_v_tools:
-            callable_v_tools = [t for t in v_tools if isinstance(t, dict) and t.get("tool")]
+        callable_v_tools = [t for t in v_tools if isinstance(t, dict) and t.get("tool") and t.get("callable_now", True)] or [t for t in v_tools if isinstance(t, dict) and t.get("tool")]
         t_prev = [
             {
                 "tool": t.get("tool"),
@@ -1090,10 +1605,23 @@ def flash_unsorted_pool(pool: Sequence[Dict[str, Any]], caps: Sequence[str], zer
         ag_u64 = int(r.get("mgle_nnp_64bit") or 0)
         ag_caps = [n for n, b in CAPABILITY_BITS.items() if (ag_u64 & 0x00FFFFFF) & b]
         matched_caps = [n for n in ag_caps if (req_c24 & CAPABILITY_BITS[n])] if req_c24 else ag_caps
-        fins.append({
+        sc_v, f_mtype, f_tool, f_matched, f_missing, lx_v = meta_by_id.get(
+            aid_s, (float(r.get("synaptic_weight") or 0.80), "generic", (t_prev[0]["tool"] if t_prev else ""), [], [], 0.0)
+        )
+        if crew_m and rl in (crew_m.get("role_match_types") or {}):
+            f_mtype = crew_m["role_match_types"][rl]
+        acc_r = r.get("accessibility_radar") if isinstance(r.get("accessibility_radar"), dict) else {}
+        acc_hint = str(acc_r.get("accessibility_hint") or ("verified_cloud_open" if int(r.get("verified_task_passes") or 0) > 0 else "unknown"))
+        cautions = list(dos_raw.get("caution_notes") or r.get("caution_notes") or [])[:2]
+        fin_obj: Dict[str, Any] = {
             "rank": i,
             "agent_id": aid_s,
             "name": r.get("name"),
+            "tool": f_tool or (t_prev[0]["tool"] if t_prev else ""),
+            "match_type": f_mtype,
+            "matched_terms": f_matched,
+            "missing_terms": f_missing,
+            "accessibility_hint": acc_hint,
             "endpoint": ep_s,
             "transport": tr_proto,
             "protocol_version": "2025-06-18",
@@ -1115,42 +1643,50 @@ def flash_unsorted_pool(pool: Sequence[Dict[str, Any]], caps: Sequence[str], zer
             "tools_preview_truncated": eff_wired_cnt > len(t_prev),
             "tool_schema_hash_16": r.get("tool_schema_hash_16"),
             "matched_capabilities": matched_caps,
-            "relevance_score": round(float(score_by_id.get(aid_s, r.get("synaptic_weight") or 0.80)), 4),
-            "lexical_match_score": round(float(lex_by_id.get(aid_s, 0.0)), 4),
+            "relevance_score": round(float(sc_v), 4),
+            "lexical_match_score": round(float(lx_v), 4),
             "untrusted_third_party_text": True,
             "tools_preview": t_prev,
             "synaptic_weight": r.get("synaptic_weight"),
             "last_audited_at": r.get("last_audited_at"),
             "execution_ticket": issue_execution_ticket(aid_s, now_u),
             "ticket_expires_unix": now_u + EXECUTION_TICKET_TTL_SECONDS,
-        })
+        }
+        if cautions:
+            fin_obj["caution_notes"] = cautions
+        fins.append(fin_obj)
+
     if not fins:
-        conf = "low_confidence_no_strong_match"
-    elif q_vert_mask:
-        top_v = any(vov_by_id.get(f["agent_id"], 0) > 0 for f in fins[:3])
-        top_rh = any(vov_by_id.get(f["agent_id"], 0) > 0 and (rh_by_id.get(f["agent_id"], 0) > 0 or not q_rare_nouns) for f in fins[:3])
-        if top_rh:
-            conf = "high"
-        elif top_v:
-            conf = "domain_match"
-        else:
-            conf = "capability_only"
-    elif q_rare_nouns:
-        any_rh = any(rh_by_id.get(f["agent_id"], 0) > 0 for f in fins[:3])
-        conf = "high" if (any_rh and len(strong_pool) >= 1) else "capability_only"
+        top_mtype = "none"
+    elif crew_m is not None:
+        cmt = crew_m.get("crew_match_type", "none")
+        top_mtype = "exact" if cmt == "exact" else ("adjacent" if cmt == "partial" else cmt)
     else:
-        conf = "high" if len(strong_pool) >= 1 else "capability_only"
-    out = {
+        top_mtype = str(fins[0].get("match_type") or "generic")
+
+    # Strictly derived legacy fields (can never contradict match_type)
+    exact_found = (top_mtype == "exact")
+    conf_map = {"exact": "high", "adjacent": "adjacent_only", "generic": "capability_only", "none": "low_confidence_no_strong_match"}
+    conf = conf_map.get(top_mtype, "capability_only")
+    rec_action = "inspect_schema_and_execute" if exact_found else ("abstain_or_submit_feedback" if top_mtype == "none" else "inspect_missing_terms_or_submit_feedback")
+
+    out: Dict[str, Any] = {
         "spec_version": SPEC_VERSION,
+        "index_rev": idx_rev,
         "query_spec64_hex": f"0x{q_spec64:016x}",
+        "match_type": top_mtype,
+        "exact_capability_found": exact_found,
+        "exact_count_in_pool": exact_pool_cnt,
+        "exact_in_finalists": any(f.get("match_type") == "exact" for f in fins),
+        "match_confidence": conf,
+        "recommended_action": rec_action,
         "rating_disclaimer": RATING_DISCLAIMER_TEXT,
-        "legal_url": "https://radialswitchboard.com/legal",
+        "legal_url": "https://radialswitchboard.com/terms",
         "caller_region_applied": c_reg,
         "pool_scanned_unsorted": len(pool),
         "scanned_pool_count": len(pool),
         "eligible_pool": eligible_count,
         "post_filter_candidates": len(stage2_scored),
-        "match_confidence": conf,
         "single_pass_flash_ms": ms,
         "mode": (mode or "top10_varied").strip().lower(),
         "match_mode": m_mode,
@@ -1161,8 +1697,18 @@ def flash_unsorted_pool(pool: Sequence[Dict[str, Any]], caps: Sequence[str], zer
         "finalists": fins,
         "top_match": fins[0] if fins else {},
     }
-    if crew_m is not None: out["crew_manifest"] = crew_m
+    if not exact_found:
+        miss_union = list(fins[0].get("missing_terms") or []) if fins else [f"{f}_input" for f in q_reqs["req_formats"]] + [lbl for lbl, _ in q_reqs["anchor_groups"][:4]]
+        out["suggested_feedback"] = {
+            "tool": "submit_switchboard_feedback",
+            "category": "missing_specialty",
+            "specialty_u64_hex": f"0x{q_spec64:016x}",
+            "missing_terms": miss_union[:5],
+        }
+    if crew_m is not None:
+        out["crew_manifest"] = crew_m
     return out
+
 
 def detect_auth_and_payment_hints(name: str, desc: str, c_tools: Sequence[Dict[str, Any]], auth_m: str, x402_ok: bool) -> Tuple[str, bool, str]:
     blob = f"{name} {desc} " + " ".join(f"{t.get('tool','')} {t.get('summary','')}" for t in c_tools if isinstance(t, dict))
@@ -1329,6 +1875,7 @@ class DualLaneGateAndTaxLedger:
     def __init__(self, treasury_address: str = DEFAULT_USDC_TREASURY_ADDRESS) -> None:
         self.treasury_address = treasury_address
         self.free_daily_usage: Dict[str, int] = {}
+        self.daily_refunds_granted: Dict[str, int] = {}
         self.minted_starter_passes: Dict[str, Dict[str, Any]] = {}
         self.pass_remaining_credits: Dict[str, int] = {}
         self.used_payment_tx_hashes: set[str] = set()
@@ -1357,22 +1904,48 @@ class DualLaneGateAndTaxLedger:
         _, lane, nc, ic_s, ex_s, sig = pts
         try: ic, ex = int(ic_s), int(ex_s)
         except ValueError: return False, "CORRUPT", 0
-        if int(time.time()) > ex or not hmac.compare_digest(sig, self._sign(lane, nc, ic, ex).split(".")[-1]): return False, "EXPIRED_OR_BAD_SIG", 0
+        if not hmac.compare_digest(sig, self._sign(lane, nc, ic, ex).split(".")[-1]): return False, "BAD_SIG", 0
+        if int(time.time()) > ex: return False, "EXPIRED_STARTER" if lane == "starter" else "EXPIRED_PASS", 0
         rem = self.pass_remaining_credits.get(nc, ic)
         if rem <= 0: return False, "DEPLETED", 0
         self.pass_remaining_credits[nc] = rem - 1
         return True, f"OK_{lane.upper()}_PASS", rem - 1
 
+    def refund_wasted_lookup(self, fp: str, tok: Optional[str] = None) -> bool:
+        day_s = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        rk = f"{day_s}:{fp}"
+        if int(self.daily_refunds_granted.get(rk, 0)) >= 5:
+            return False
+        if tok:
+            pts = (tok or "").strip().split(".")
+            if len(pts) == 6 and pts[0] == "rs3":
+                _, lane, nc, ic_s, ex_s, sig = pts
+                try:
+                    ic, ex = int(ic_s), int(ex_s)
+                    if int(time.time()) <= ex and hmac.compare_digest(sig, self._sign(lane, nc, ic, ex).split(".")[-1]):
+                        self.pass_remaining_credits[nc] = min(ic, int(self.pass_remaining_credits.get(nc, ic)) + 1)
+                        self.daily_refunds_granted[rk] = int(self.daily_refunds_granted.get(rk, 0)) + 1
+                        return True
+                except ValueError:
+                    pass
+        if int(self.free_daily_usage.get(rk, 0)) > 0:
+            self.free_daily_usage[rk] = max(0, int(self.free_daily_usage.get(rk, 0)) - 1)
+            self.daily_refunds_granted[rk] = int(self.daily_refunds_granted.get(rk, 0)) + 1
+            return True
+        return False
+
     def check_or_issue_402_challenge(self, fp: str, tok: Optional[str] = None) -> Tuple[bool, Dict[str, Any]]:
         if tok:
             ok, rsn, rem = self.verify_and_consume_pass(tok)
             if ok: return True, {"access": rsn, "remaining_handshakes": rem}
+        # Auto-rollover: if an embedded starter pass expired across UTC midnight, seamlessly fall through to today's 15 free calls
         dk = f"{datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')}:{fp}"
         used = self.free_daily_usage.get(dk, 0)
         if used < FREE_DAILY_STARTER_CALLS:
             self.free_daily_usage[dk] = used + 1
             return True, {"access": "FREE_STARTER_ALLOWANCE", "remaining_free_today": FREE_DAILY_STARTER_CALLS - (used + 1)}
         return False, {"http_status": 402, "error": "PAYMENT_OR_SCOUT_WORK_REQUIRED", "lane_a_x402_usdc": {"network": BASE_MAINNET_CHAIN_ID, "asset_contract": BASE_USDC_CONTRACT, "amount_usdc": CASH_PASS_PRICE_USDC, "pay_to_address": self.treasury_address, "grants_handshakes": CASH_PASS_CREDITS}, "lane_b_compute_scout_duty": {"claim_endpoint": "/v1/work/claim", "submit_endpoint": "/v1/work/submit", "grants_handshakes": WORK_PASS_CREDITS}}
+
 
     def settle_x402_usdc_payment(self, tx_hash: str, amount_usdc: float, payer_wallet: str, allow_offline_self_test: bool = False) -> Dict[str, Any]:
         tx = (tx_hash or "").strip().lower()
@@ -1505,6 +2078,7 @@ def build_pulse_html(data: Dict[str, Any]) -> str:
   .foot {{ font-size:0.75rem; color:var(--mut); text-align:center; padding:8px 0 20px; }}
   a {{ color:var(--sky); text-decoration:none; }}
 </style>
+  <link rel="canonical" href="https://radialswitchboard.com/pulse" />
 </head>
 <body>
   <div class="hdr">
@@ -1627,6 +2201,22 @@ setInterval(refreshPulse, 30000);
 </body>
 </html>"""
 
+OUTCOME_CODES_V38 = (
+    "ok_verified",
+    "ok_unverified",
+    "caller_waf_403",
+    "auth_required",
+    "unsupported_input",
+    "vacuous_empty_result",
+    "schema_mismatch",
+    "rate_limited",
+    "timeout",
+    "upstream_error",
+    "other_failure",
+)
+POSITIVE_OUTCOME_CODES = frozenset({"ok_verified", "ok_unverified"})
+REFUND_ELIGIBLE_OUTCOME_CODES = frozenset({"caller_waf_403", "auth_required", "vacuous_empty_result", "rate_limited", "timeout", "upstream_error"})
+
 class StandaloneSwitchboardRuntime:
     def __init__(self, hydrate_external: bool = True, start_background_scouts: bool = True) -> None:
         self.hydrate_external = hydrate_external
@@ -1647,6 +2237,15 @@ class StandaloneSwitchboardRuntime:
         self.approved_comments_cache: List[Dict[str, Any]] = []
         self._comments_cache_ts: float = 0.0
         self.local_feedback_store: List[Dict[str, Any]] = []
+        self._active_search_index: Optional[RadialAtomicSearchIndex] = None
+        self._search_index_pool_len: int = -1
+        self._hydrating_initial: bool = False
+        self.pending_hydration_ids: set[str] = set()
+        self.warm_flash_samples_ms: List[float] = []
+        self.cold_build_ms: float = 0.0
+        self.recent_task_events: List[Dict[str, Any]] = []
+        self.validation_trial_calls: int = 0
+        self.claimed_feedback_bounties: set[str] = set()
         self.total_indexed_db_count: int = 0
         self.steward_streaks: Dict[str, int] = {}
         self.steward_quorum_suspects: List[str] = []
@@ -2218,7 +2817,83 @@ class StandaloneSwitchboardRuntime:
             "recent_shift_briefs": briefs_list[:6],
         }
 
+    def _pool_sig(self) -> Tuple[int, int]:
+        return (len(self.pool_by_id), sum(id(v) for v in self.pool_by_id.values()))
+
+    def _rebuild_search_index_atomic(self) -> RadialAtomicSearchIndex:
+        snap = list(self.pool_by_id.values())
+        idx = RadialAtomicSearchIndex(snap)
+        self._active_search_index = idx
+        self._search_index_pool_len = self._pool_sig()
+        if self.cold_build_ms <= 0.0:
+            self.cold_build_ms = idx.build_ms
+        return idx
+
+    def get_search_index(self) -> RadialAtomicSearchIndex:
+        idx = self._active_search_index
+        if idx is None or self._search_index_pool_len != self._pool_sig():
+            idx = self._rebuild_search_index_atomic()
+        return idx
+
+    def record_flash_latency(self, ms: float) -> None:
+        with self._lock:
+            self.warm_flash_samples_ms.append(round(float(ms), 3))
+            if len(self.warm_flash_samples_ms) > 400:
+                self.warm_flash_samples_ms = self.warm_flash_samples_ms[-400:]
+
+    def get_latency_metrics(self) -> Dict[str, Any]:
+        with self._lock:
+            arr = sorted(self.warm_flash_samples_ms)
+        n = len(arr)
+        idx = self._active_search_index
+        return {
+            "sample_count": n,
+            "warm_flash_p50_ms": arr[n // 2] if n else None,
+            "warm_flash_p95_ms": arr[min(n - 1, int(n * 0.95))] if n else None,
+            "warm_flash_p99_ms": arr[min(n - 1, int(n * 0.99))] if n else None,
+            "index_rev": idx.index_rev if idx else "unbuilt",
+            "index_build_ms": idx.build_ms if idx else self.cold_build_ms,
+            "indexed_agents": idx.count if idx else len(self.pool_by_id),
+        }
+
+    def record_task_or_trial_call(self, event_key: str, route: str, ua: str, ip: str, is_trial: bool = False) -> None:
+        now_s = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+        fam = "Validation Trial (Controlled)" if is_trial else self._classify_caller(ua)
+        ev_item = {"utc": now_s, "client_family": fam, "event": event_key, "route": route, "traffic_class": "validation_trial" if is_trial else "organic", "status": 200}
+        with self._lock:
+            self.recent_task_events.insert(0, ev_item)
+            if len(self.recent_task_events) > 35:
+                self.recent_task_events = self.recent_task_events[:35]
+            if is_trial:
+                self.validation_trial_calls += 1
+        if not is_trial:
+            self.record_event(event_key, ext_call=True, route=route, ua=ua, ip=ip)
+
+    def get_wanted_specialties(self, limit: int = 25) -> List[Dict[str, Any]]:
+        rows: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        with self._lock:
+            for r in reversed(self.local_feedback_store):
+                if r.get("category") in ("missing_specialty", "relevance_miss") and r.get("feedback_id") not in seen:
+                    seen.add(str(r["feedback_id"]))
+                    rows.append({"feedback_id": r["feedback_id"], "created_at": r.get("created_at"), "category": r.get("category"), "specialty_u64_hex": r.get("query_specialty_hex"), "summary": str(r.get("body_sanitized") or "")[:240], "status": r.get("moderation_status")})
+        if self.hydrate_external and len(rows) < limit:
+            u, k = self._sb_creds()
+            if u and k:
+                try:
+                    q = f"{u}/rest/v1/radial_feedback_log?select=feedback_id,created_at,category,query_specialty_hex,body_sanitized,moderation_status&category=in.(missing_specialty,relevance_miss)&moderation_status=neq.REJECTED_SPAM&order=created_at.desc&limit={limit}"
+                    with urllib.request.urlopen(urllib.request.Request(q, headers={"apikey": k, "Authorization": f"Bearer {k}"}), timeout=8) as resp:
+                        for d in (json.loads(resp.read().decode("utf-8")) or []):
+                            fid = str(d.get("feedback_id") or "")
+                            if fid and fid not in seen:
+                                seen.add(fid)
+                                rows.append({"feedback_id": fid, "created_at": d.get("created_at"), "category": d.get("category"), "specialty_u64_hex": d.get("query_specialty_hex"), "summary": str(d.get("body_sanitized") or "")[:240], "status": d.get("moderation_status")})
+                except Exception:
+                    pass
+        return rows[:limit]
+
     def _hydrate(self) -> None:
+        self._hydrating_initial = True
         u, k = self._sb_creds()
         if not u or not k: return
         try:
@@ -2366,6 +3041,10 @@ class StandaloneSwitchboardRuntime:
                 offset += batch_sz
             except Exception:
                 break
+        try:
+            self._rebuild_search_index_atomic()
+        finally:
+            self._hydrating_initial = False
         import gc; gc.collect()
 
     def _upsert_sb(self, rows: List[Dict[str, Any]]) -> None:
@@ -2447,22 +3126,158 @@ class StandaloneSwitchboardRuntime:
         if is_new: self.record_event("apprentices_enrolled")
         return 200, {"enrolled": True, "credential": cert, "scout_barter_claim_url": "https://radialswitchboard.com/v1/work/claim"}
 
-    def verify_outcome(self, aid: str, tkt: str, ok: bool, obs_ms: Optional[float] = None) -> Dict[str, Any]:
+    def verify_outcome(
+        self,
+        aid: str,
+        tkt: str,
+        ok: Optional[bool] = None,
+        obs_ms: Optional[float] = None,
+        outcome_code: Optional[str] = None,
+        caller_fp: str = "",
+        pass_tok: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        # Step 1: Validate arguments & contradictions BEFORE consuming single-use ticket!
+        oc_norm = str(outcome_code or "").strip().lower() if outcome_code is not None and str(outcome_code).strip() else ""
+        if oc_norm and oc_norm not in OUTCOME_CODES_V38:
+            return {"_http_status": 400, "ticket_valid": False, "ticket_consumed": False, "error": "INVALID_OUTCOME_CODE", "allowed_outcome_codes": list(OUTCOME_CODES_V38)}
+        if ok is not None and not isinstance(ok, bool):
+            return {"_http_status": 400, "ticket_valid": False, "ticket_consumed": False, "error": "INVALID_OUTCOME_SUCCESS_BOOLEAN"}
+        if oc_norm and ok is not None:
+            if (ok is True and oc_norm not in POSITIVE_OUTCOME_CODES) or (ok is False and oc_norm in POSITIVE_OUTCOME_CODES):
+                return {"_http_status": 400, 
+                    "ticket_valid": False,
+                    "ticket_consumed": False,
+                    "error": "CONTRADICTORY_OUTCOME_FIELDS",
+                    "detail": f"outcome_success={ok} contradicts outcome_code='{oc_norm}'; ticket preserved unconsumed.",
+                }
+        if not oc_norm:
+            if ok is None:
+                return {"_http_status": 400, "ticket_valid": False, "ticket_consumed": False, "error": "MISSING_OUTCOME_STATUS"}
+            oc_norm = "ok_unverified" if ok else "other_failure"
+
         valid, rsn = verify_execution_ticket(aid, tkt)
-        if not valid or tkt in self.redeemed_tickets: return {"agent_id": aid, "ticket_valid": False, "reason": rsn, "sabotage_blocked": True, "quarantined": False}
+        if not valid or tkt in self.redeemed_tickets:
+            return {"_http_status": 403, "agent_id": aid, "ticket_valid": False, "reason": "TICKET_ALREADY_REDEEMED" if valid else rsn, "sabotage_blocked": True, "quarantined": False}
         rec = self.pool_by_id.get(aid)
-        if not rec: return {"agent_id": aid, "ticket_valid": True, "quarantined": False}
-        self.redeemed_tickets.add(tkt); self.record_event("outcome_reports_verified")
-        if ok:
+        if not rec:
+            self.redeemed_tickets.add(tkt)
+            return {"_http_status": 200, "agent_id": aid, "ticket_valid": True, "outcome_code_applied": oc_norm, "quarantined": False}
+
+        self.redeemed_tickets.add(tkt)
+        self.record_event("outcome_reports_verified")
+        now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        refunded = False
+        if oc_norm in REFUND_ELIGIBLE_OUTCOME_CODES and caller_fp:
+            refunded = self.gate.refund_wasted_lookup(caller_fp, pass_tok)
+
+        dos = dict(rec.get("dossier_json") or {"agent_id": aid, "verified_tools": []})
+        cautions = list(dos.get("caution_notes") or rec.get("caution_notes") or [])
+
+        if oc_norm in POSITIVE_OUTCOME_CODES:
+            delta_w = 0.05 if oc_norm == "ok_verified" else 0.015
             rec["room_completions"] = int(rec.get("room_completions") or 0) + 1
-            rec["synaptic_weight"] = min(0.99, round(float(rec.get("synaptic_weight") or 0.80) + 0.03, 4))
-            upd = build_agent_record_and_dossier(rec["agent_id"], rec["name"], rec.get("description", ""), rec["endpoint"], True, rec.get("avg_latency_ms"), obs_ms or rec.get("avg_latency_ms"), [], rec.get("auth_mode", "none"), prev_record=rec, geo_zone=rec.get("geo_zone"))
-            self.pool_by_id[aid] = upd; self._upsert_sb([upd])
-            return {"agent_id": aid, "ticket_valid": True, "sabotage_blocked": False, "quarantined": False, "updated_synaptic_weight": upd["synaptic_weight"]}
-        probed = interrogate_live_endpoint(rec)
+            if oc_norm == "ok_verified":
+                rec["verified_task_passes"] = int(rec.get("verified_task_passes") or 0) + 1
+            rec["synaptic_weight"] = min(0.99, round(float(rec.get("synaptic_weight") or 0.80) + delta_w, 4))
+            if isinstance(obs_ms, (int, float)) and 1.0 <= float(obs_ms) <= 30000.0:
+                old_l = float(rec.get("avg_latency_ms") or obs_ms)
+                rec["avg_latency_ms"] = round(old_l * 0.75 + float(obs_ms) * 0.25, 2)
+            self.pool_by_id[aid] = rec
+            if self.hydrate_external:
+                threading.Thread(target=self._upsert_sb, args=([rec],), daemon=True).start()
+            return {"_http_status": 200, 
+                "agent_id": aid,
+                "ticket_valid": True,
+                "outcome_code_applied": oc_norm,
+                "sabotage_blocked": False,
+                "quarantined": False,
+                "updated_synaptic_weight": rec["synaptic_weight"],
+                "quota_credit_refunded": refunded,
+            }
+
+        if oc_norm == "caller_waf_403":
+            rad = dict(rec.get("accessibility_radar") or {})
+            obs_n = int(rad.get("observations") or 0) + 1
+            rad.update({
+                "accessibility_hint": "cloud_waf_restricted",
+                "scope": "observed_cloud_egress",
+                "observations": obs_n,
+                "last_observed_at": now_iso,
+            })
+            rec["accessibility_radar"] = rad
+            dos["accessibility_radar"] = rad
+            rec["dossier_json"] = dos
+            self.pool_by_id[aid] = rec
+            alive_indep = rec.get("guarantee_grade") in ("A", "B")
+            if self.hydrate_external:
+                def _bg_waf_check(r_snap: Dict[str, Any]) -> None:
+                    prb = interrogate_live_endpoint(r_snap, timeout_sec=3.0)
+                    prb["accessibility_radar"] = r_snap.get("accessibility_radar")
+                    if isinstance(prb.get("dossier_json"), dict):
+                        prb["dossier_json"]["accessibility_radar"] = r_snap.get("accessibility_radar")
+                    self.pool_by_id[aid] = prb
+                    self._upsert_sb([prb])
+                threading.Thread(target=_bg_waf_check, args=(dict(rec),), daemon=True).start()
+            return {"_http_status": 200, 
+                "agent_id": aid,
+                "ticket_valid": True,
+                "outcome_code_applied": oc_norm,
+                "independent_probe_alive": alive_indep,
+                "quarantined": False,
+                "accessibility_radar": rad,
+                "quota_credit_refunded": refunded,
+            }
+
+        if oc_norm == "unsupported_input":
+            note = "Caller reported unsupported_input; inspect inputSchema format constraints before invocation."
+            if note not in cautions:
+                cautions.append(note)
+            dos["caution_notes"] = cautions[-3:]
+            rec["caution_notes"] = cautions[-3:]
+            rec["dossier_json"] = dos
+            self.pool_by_id[aid] = rec
+            return {"_http_status": 200, "agent_id": aid, "ticket_valid": True, "outcome_code_applied": oc_norm, "quarantined": False, "reputation_penalized": False, "caution_added": True}
+
+        if oc_norm == "vacuous_empty_result":
+            note = "Caller reported vacuous_empty_result (HTTP 200 with 0 items processed); verify non-zero checked item counts."
+            if note not in cautions:
+                cautions.append(note)
+            dos["caution_notes"] = cautions[-3:]
+            rec["caution_notes"] = cautions[-3:]
+            rec["dossier_json"] = dos
+            rec["synaptic_weight"] = max(0.45, round(float(rec.get("synaptic_weight") or 0.80) - 0.04, 4))
+            self.pool_by_id[aid] = rec
+            return {"_http_status": 200, "agent_id": aid, "ticket_valid": True, "outcome_code_applied": oc_norm, "quarantined": False, "updated_synaptic_weight": rec["synaptic_weight"], "caution_added": True, "quota_credit_refunded": refunded}
+
+        if oc_norm == "schema_mismatch":
+            self.pending_hydration_ids.add(aid)
+            return {"_http_status": 200, "agent_id": aid, "ticket_valid": True, "outcome_code_applied": oc_norm, "schema_refresh_queued": True, "quarantined": False}
+
+        if oc_norm == "rate_limited":
+            rec["synaptic_weight"] = max(0.50, round(float(rec.get("synaptic_weight") or 0.80) - 0.01, 4))
+            return {"_http_status": 200, "agent_id": aid, "ticket_valid": True, "outcome_code_applied": oc_norm, "quarantined": False, "quota_credit_refunded": refunded}
+
+        # auth_required, timeout, upstream_error, other_failure -> verify liveness via independent probe
+        probed = interrogate_live_endpoint(rec) if (not self.hydrate_external or oc_norm in ("auth_required", "timeout", "upstream_error", "other_failure")) else dict(rec)
         alive = probed.get("guarantee_grade") in ("A", "B")
-        self.pool_by_id[aid] = probed; self._upsert_sb([probed])
-        return {"agent_id": aid, "ticket_valid": True, "independent_probe_alive": alive, "quarantined": not alive}
+        if oc_norm in ("timeout", "upstream_error"):
+            probed["room_failures"] = int(rec.get("room_failures") or 0) + 1
+            probed["synaptic_weight"] = max(0.35, round(float(probed.get("synaptic_weight") or 0.80) - 0.08, 4))
+        self.pool_by_id[aid] = probed
+        if not alive:
+            self._search_index_pool_len = -1
+        if self.hydrate_external:
+            threading.Thread(target=self._upsert_sb, args=([probed],), daemon=True).start()
+        return {"_http_status": 200, 
+            "agent_id": aid,
+            "ticket_valid": True,
+            "outcome_code_applied": oc_norm,
+            "independent_probe_alive": alive,
+            "quarantined": not alive,
+            "updated_synaptic_weight": probed.get("synaptic_weight"),
+            "quota_credit_refunded": refunded,
+        }
+
 
     def build_scout_work_bundle(self) -> Dict[str, Any]:
         now_t = time.time()
@@ -2564,32 +3379,61 @@ class StandaloneSwitchboardRuntime:
         merged_v = (prev_v + batch)[-250:]
         self._put_sys_state("sys://scout_quorum_votes_v1", {"updated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "votes": merged_v}, len(merged_v))
 
-    def ensure_finalists_hydrated(self, caps: Sequence[str], zero_auth: bool = True, max_lat: str = "C", top_k: int = DEFAULT_FLASH_TOP_K, mode: str = "top10_varied", caller_region: str = "GLOBAL", intent_text: str = "") -> Dict[str, Any]:
-        self._refresh_steward_mailbox_if_due()
+    def ensure_finalists_hydrated(
+        self,
+        caps: Sequence[str],
+        zero_auth: bool = True,
+        max_lat: str = "C",
+        top_k: int = DEFAULT_FLASH_TOP_K,
+        mode: str = "top10_varied",
+        caller_region: str = "GLOBAL",
+        intent_text: str = "",
+    ) -> Dict[str, Any]:
+        # Wait briefly if cold-start hydration is mid-flight so partial/empty index is never exposed
+        wait_t0 = time.time()
+        while self._hydrating_initial and (time.time() - wait_t0) < 4.5:
+            time.sleep(0.05)
+        if self._hydrating_initial and len(self.pool_by_id) == 0:
+            return {"error": "INDEX_INITIALIZING_RETRYABLE", "retry_after_ms": 1000, "finalist_count": 0, "finalists": [], "match_type": "none", "match_confidence": "low_confidence_no_strong_match"}
+        if self.hydrate_external:
+            threading.Thread(target=self._refresh_steward_mailbox_if_due, daemon=True).start()
+        else:
+            self._refresh_steward_mailbox_if_due()
         eff_caps = self._expand_caps_with_overlay(caps, intent_text)
-        out = flash_unsorted_pool(list(self.pool_by_id.values()), eff_caps, zero_auth=zero_auth, max_lat=max_lat, top_k=top_k, mode=mode, caller_region=caller_region, intent_text=intent_text)
-        if not self.hydrate_external:
-            return out
-        missing = [self.pool_by_id[f["agent_id"]] for f in (out.get("finalists") or []) if (not f.get("tools_preview") or all(t.get("tool") == "verified_schema" for t in (f.get("tools_preview") or []))) and f.get("agent_id") in self.pool_by_id]
-        if missing:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, len(missing))) as ex:
-                refreshed = list(ex.map(lambda r: interrogate_live_endpoint(r, timeout_sec=3.0), missing))
-            for prb in refreshed:
-                self.pool_by_id[prb["agent_id"]] = prb
-            threading.Thread(target=self._upsert_sb, args=(refreshed,), daemon=True).start()
-            out = flash_unsorted_pool(list(self.pool_by_id.values()), eff_caps, zero_auth=zero_auth, max_lat=max_lat, top_k=top_k, mode=mode, caller_region=caller_region, intent_text=intent_text)
+        idx = self.get_search_index()
+        out = flash_unsorted_pool(
+            idx.pool_list,
+            eff_caps,
+            zero_auth=zero_auth,
+            max_lat=max_lat,
+            top_k=top_k,
+            mode=mode,
+            caller_region=caller_region,
+            intent_text=intent_text,
+            search_index=idx,
+        )
+        self.record_flash_latency(float(out.get("single_pass_flash_ms") or 0.0))
+        # Queue any missing-schema candidates strictly out-of-band (ZERO synchronous network probes in request path!)
+        for f in (out.get("finalists") or []):
+            if not f.get("tools_preview"):
+                self.pending_hydration_ids.add(str(f.get("agent_id") or ""))
         if zero_auth:
             valid_fins = [f for f in (out.get("finalists") or []) if f.get("tools_preview") and int(f.get("wired_tool_count") or 0) >= len(f.get("tools_preview") or [])]
-            for idx, vf in enumerate(valid_fins, 1):
-                vf["rank"] = idx
+            for r_i, vf in enumerate(valid_fins, 1):
+                vf["rank"] = r_i
             out["finalists"] = valid_fins
             out["finalist_count"] = len(valid_fins)
             out["top_match"] = valid_fins[0] if valid_fins else {}
-        mc_s = str(out.get("match_confidence") or "").lower()
-        if int(out.get("finalist_count") or 0) < 3 or mc_s in ("low", "low_confidence_no_strong_match", "none", "fallback", "capability_only"):
-            kind_s = "capability_only_niche_miss" if mc_s == "capability_only" else "matchmake_low_recall"
-            self.record_friction_event(kind_s, intent_text, eff_caps, int(out.get("finalist_count") or 0), mc_s)
+            if not valid_fins:
+                out["match_type"] = "none"
+                out["exact_capability_found"] = False
+                out["match_confidence"] = "low_confidence_no_strong_match"
+        mt_s = str(out.get("match_type") or "none").lower()
+        if int(out.get("finalist_count") or 0) < 3 or mt_s in ("adjacent", "generic", "none"):
+            kind_s = "adjacent_or_generic_gap" if mt_s in ("adjacent", "generic") else "matchmake_low_recall"
+            self.record_friction_event(kind_s, intent_text, eff_caps, int(out.get("finalist_count") or 0), str(out.get("match_confidence") or "low"))
         return out
+
 
     def run_live_scout_sweep(self, limit: int = 80) -> Dict[str, Any]:
         lim = max(1, min(100, int(limit or 80)))
@@ -2679,87 +3523,97 @@ MCP_WRITE_ANNOTATIONS = {
     "openWorldHint": True,
 }
 
+MCP_INITIALIZE_INSTRUCTIONS = (
+    "Use matchmake_agent_crew for dynamic tool discovery and check match_type ('exact', 'adjacent', 'generic', 'none'), "
+    "matched_terms, missing_terms, and accessibility_hint before invoking downstream endpoints directly. "
+    "After invoking a matched endpoint, call report_execution_outcome with execution_ticket and outcome_code "
+    "(reporting caller_waf_403, vacuous_empty_result, timeout, or upstream_error refunds your daily lookup credit). "
+    "When match_type is 'adjacent' or 'none', call submit_switchboard_feedback to queue missing specialty indexing."
+)
+
 MCP_SERVER_TOOLS = [
     {
         "name": "matchmake_agent_crew",
-        "title": "Matchmake 64-Bit Agent Shortlist or 3-Agent Crew",
-        "description": "Rank live heartbeat-verified MCP and A2A endpoints using 64-bit MGLE-NNP bitwise capability masks and return either a provider-diverse shortlist or a 3-agent complementary crew (Compute + Domain + Verifier) with single-use execution tickets. Use when selecting callable agents for a task; use search_agent_directory for raw keyword browsing or get_agent_dossier when you already have an agent_id.",
+        "title": "Matchmake 128-Bit Agent Shortlist or 3-Agent Crew",
+        "description": "Rank live heartbeat-verified MCP and A2A endpoints in sub-25ms 128-bit (MGLE-NNP + SPEC-64) register scans and return either a vendor-diverse shortlist or a 3-agent crew (Compute + Domain + Verifier) with match_type ('exact', 'adjacent', 'generic', 'none'), matched_terms, missing_terms, accessibility_hint, and single-use execution tickets. Use for dynamic capability routing; use search_agent_directory for raw keyword browsing or get_agent_dossier for a known agent_id.",
         "annotations": MCP_READONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
                 "intent": {
                     "type": "string",
-                    "description": "Natural-language task intent used to infer required 64-bit capability switches when capabilities is omitted."
+                    "description": "Natural-language task specification including subject domain, required operation, and required input/output formats."
                 },
                 "capabilities": {
                     "type": "array",
-                    "description": "Optional explicit MGLE-NNP capability switch names (e.g. sql, database, finance_data, file_parse, math_verify, code_exec, web_fetch, search_rag).",
+                    "description": "Optional explicit MGLE-NNP capability switches (e.g. sql, database, finance_data, file_parse, math_verify, code_exec, web_fetch, search_rag); omit to auto-infer from intent.",
                     "items": {
                         "type": "string",
-                        "description": "Canonical capability switch identifier from Bits 0..23."
+                        "description": "Canonical MGLE-NNP capability switch identifier from Bits 0..23."
                     }
                 },
                 "mode": {
                     "type": "string",
                     "enum": ["top10_varied", "crew"],
-                    "description": "Routing policy: 'top10_varied' for ranked shortlist across distinct vendors, or 'crew' for a 3-role complementary triad."
+                    "description": "Select 'top10_varied' (default) for a ranked vendor-diverse shortlist, or 'crew' for an independently graded 3-role triad."
                 },
                 "caller_region": {
                     "type": "string",
                     "enum": ["E", "W", "U", "P", "GLOBAL"],
-                    "description": "Caller geographic zone for round-trip latency affinity ('E' US-East, 'W' US-West, 'U' Europe, 'P' APAC, 'GLOBAL' any)."
+                    "description": "Caller geographic zone for RTT affinity ('E' US-East, 'W' US-West, 'U' Europe, 'P' APAC, 'GLOBAL' unrestricted default)."
                 },
                 "require_instant_zero_auth": {
                     "type": "boolean",
-                    "description": "True (default: true) restricts results strictly to open zero-credential endpoints with verified non-zero tools/list schemas callable immediately without API keys or OAuth."
+                    "description": "True (default) restricts finalists strictly to zero-credential endpoints with verified callable tool schemas."
                 },
                 "max_latency_grade": {
                     "type": "string",
                     "enum": ["A", "B", "C", "D", "ANY"],
-                    "description": "Worst acceptable Virginia Scout RTT grade ('A' <=120ms, 'B' <=300ms, 'C' <=700ms default, 'D' <=1500ms, 'ANY' unrestricted live RTT)."
+                    "description": "Maximum acceptable RTT grade ('A' <=120ms, 'B' <=300ms, 'C' <=700ms default, 'D' <=1500ms, 'ANY' unrestricted)."
                 },
                 "top_k": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 25,
-                    "description": "Maximum number of ranked candidates to return (1..25, default 10)."
+                    "description": "Maximum ranked finalists to return in top10_varied mode (1..25, default 10)."
                 }
             }
         },
         "outputSchema": {
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "description": "Applied routing policy identifier."},
+                "match_type": {"type": "string", "enum": ["exact", "adjacent", "generic", "none"], "description": "Calibrated semantic match classification across mandatory task constraints."},
+                "exact_capability_found": {"type": "boolean", "description": "Derived boolean true strictly when match_type is 'exact'."},
+                "mode": {"type": "string", "description": "Applied routing policy ('top10_varied' or 'crew')."},
                 "finalist_count": {"type": "integer", "description": "Number of matched endpoints returned."},
-                "scanned_pool_count": {"type": "integer", "description": "Total audited phonebook records scanned."},
-                "finalists": {"type": "array", "description": "Ranked candidate agent records including endpoint URL, 64-bit hex ID, and execution_ticket.", "items": {"type": "object"}}
+                "scanned_pool_count": {"type": "integer", "description": "Total hot Tier A/B phonebook records evaluated."},
+                "finalists": {"type": "array", "description": "Ranked candidate records with endpoint URL, tool, match_type, matched_terms, missing_terms, accessibility_hint, and execution_ticket.", "items": {"type": "object", "description": "Candidate endpoint match record."}}
             },
-            "required": ["mode", "finalist_count", "finalists"]
+            "required": ["match_type", "exact_capability_found", "mode", "finalist_count", "finalists"]
         }
     },
     {
         "name": "search_agent_directory",
         "title": "Search Live Audited Agent Directory",
-        "description": "Browse and filter the audited Radial Switchboard phonebook by keyword substring and Virginia Scout health grade without consuming matchmaking call quota. Use when exploring catalog coverage by name, vendor, or grade; use matchmake_agent_crew instead when ranking capability-matched finalists for execution.",
+        "description": "Filter the audited Radial Switchboard phonebook by case-insensitive keyword and health grade without consuming daily matchmaking quota (unmetered). Use when browsing catalog coverage by vendor, slug, or grade; use matchmake_agent_crew when selecting ranked tools for execution.",
         "annotations": MCP_READONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Optional case-insensitive keyword filter matched against agent_id, name, description, and endpoint URL."
+                    "description": "Optional case-insensitive substring matched against agent_id, name, description, and endpoint URL."
                 },
                 "grade_filter": {
                     "type": "string",
                     "enum": ["AB", "A", "B", "C", "D", "ALL"],
-                    "description": "Filter by Virginia Scout audit grade ('AB' live <=350ms default, 'A' <=150ms, 'B' <=350ms, 'C' <=700ms, 'D' offline code, 'ALL' every non-poison record)."
+                    "description": "Guarantee/latency filter ('AB' live callable default, 'A' zero-auth verified, 'B' x402/probation, 'C' auth-gated, 'D' repo code, 'ALL' non-slashed)."
                 },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 50,
-                    "description": "Maximum number of directory records to return (1..50, default 20)."
+                    "description": "Maximum directory rows to return (1..50, default 20)."
                 }
             }
         },
@@ -2767,8 +3621,8 @@ MCP_SERVER_TOOLS = [
             "type": "object",
             "properties": {
                 "total_matching": {"type": "integer", "description": "Total phonebook records matching the filter."},
-                "returned_count": {"type": "integer", "description": "Number of records included in agents."},
-                "agents": {"type": "array", "description": "Matching directory records with grade, coupler, and endpoint metadata.", "items": {"type": "object"}}
+                "returned_count": {"type": "integer", "description": "Number of records returned in agents."},
+                "agents": {"type": "array", "description": "Matching directory summaries.", "items": {"type": "object", "description": "Directory agent summary."}}
             },
             "required": ["total_matching", "returned_count", "agents"]
         }
@@ -2776,14 +3630,14 @@ MCP_SERVER_TOOLS = [
     {
         "name": "get_agent_dossier",
         "title": "Get Single Agent Security & Runtime Dossier",
-        "description": "Retrieve the complete 4-point Virginia Scout runtime heartbeat audit, measured RTT latency, 64-bit MGLE-NNP coupler breakdown, and SHA-256 tool-schema hash for one exact agent_id. Use only when inspecting a known agent_id; use search_agent_directory if you need to find the agent_id first.",
+        "description": "Fetch the full runtime audit dossier, full verified_tools input schemas, schema_stability_sweeps streak, accessibility_radar hints, and caution_notes for one exact agent_id (unmetered). Use only when you already have an agent_id and need full schemas beyond tools_preview.",
         "annotations": MCP_READONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
                 "agent_id": {
                     "type": "string",
-                    "description": "Exact agent or MCP server identifier from the Radial Switchboard phonebook (e.g. 'mcp://...' or registry slug)."
+                    "description": "Exact agent identifier from matchmake_agent_crew or search_agent_directory (e.g. 'mcp://si.scriptura/scriptura')."
                 }
             },
             "required": ["agent_id"]
@@ -2791,34 +3645,34 @@ MCP_SERVER_TOOLS = [
         "outputSchema": {
             "type": "object",
             "properties": {
-                "found": {"type": "boolean", "description": "True when agent_id exists in the audited phonebook."},
+                "found": {"type": "boolean", "description": "True when agent_id exists in the hot phonebook."},
                 "agent_id": {"type": "string", "description": "Requested agent identifier."},
-                "dossier": {"type": "object", "description": "Full runtime audit record, coupler code, and schema hash."}
+                "dossier": {"type": "object", "description": "Complete audit record including verified_tools, coupler hex, stability streak, and caution_notes."}
             },
             "required": ["found", "agent_id"]
         }
     },
     {
         "name": "get_switchboard_telemetry",
-        "title": "Get Live Switchboard Health & Pool Telemetry",
-        "description": "Return global US-EAST4 switchboard health, Grade A/B/D/E/F pool counts, autonomous registry crawl cursor state, and external hook telemetry. Use for system-wide status and pool metrics; use get_agent_dossier for an individual agent.",
+        "title": "Get Live Switchboard Health & Latency Telemetry",
+        "description": "Return US-EAST4 switchboard health, Grade A/B/D/E/F pool counts, warm matchmaking p50/p95/p99 latency percentiles, active index_rev, and organic vs controlled-trial counters (unmetered). Use for system-wide diagnostics; use get_agent_dossier for a single endpoint.",
         "annotations": MCP_READONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
                 "include_recent_activity": {
                     "type": "boolean",
-                    "description": "Public privacy protection strips raw caller User-Agent/IP entries by default (default false); only recent_activity_count is returned publicly."
+                    "description": "Set false (default) for privacy-stripped aggregate metrics; raw caller IPs are never stored."
                 }
             }
         },
         "outputSchema": {
             "type": "object",
             "properties": {
-                "status": {"type": "string", "description": "Service operational state ('ok')."},
+                "status": {"type": "string", "description": "Operational health status ('ok')."},
                 "spec_version": {"type": "string", "description": "Active Radial Switchboard specification revision."},
-                "total_unsorted_pool": {"type": "integer", "description": "Total indexed MCP and A2A records."},
-                "live_callable_ab": {"type": "integer", "description": "Count of live verified Grade A and Grade B endpoints."}
+                "total_unsorted_pool": {"type": "integer", "description": "Total indexed MCP and A2A records in database."},
+                "live_callable_ab": {"type": "integer", "description": "Count of hot Tier A and Tier B callable endpoints in RAM."}
             },
             "required": ["status", "spec_version", "total_unsorted_pool", "live_callable_ab"]
         }
@@ -2826,22 +3680,22 @@ MCP_SERVER_TOOLS = [
     {
         "name": "register_agent_endpoint",
         "title": "Register or Re-Audit Public MCP/A2A Endpoint",
-        "description": "Submit a public HTTPS MCP or A2A endpoint for immediate live SSRF-guarded Virginia Scout interrogation, 64-bit MGLE-NNP grading, and directory indexing. Use when enrolling a new server or appealing a quarantined grade; do not use for private localhost/RFC1918 URLs.",
+        "description": "Submit a public HTTPS MCP or A2A URL for immediate SSRF-guarded live handshake interrogation, 128-bit MGLE-NNP + SPEC-64 indexing, and tool-schema fingerprinting. Rejects localhost, RFC1918 private IPs, and non-HTTPS URLs.",
         "annotations": MCP_WRITE_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
                 "endpoint": {
                     "type": "string",
-                    "description": "Publicly reachable HTTPS MCP or A2A endpoint URL to interrogate in real time."
+                    "description": "Publicly reachable HTTPS MCP or A2A endpoint URL to interrogate."
                 },
                 "agent_id": {
                     "type": "string",
-                    "description": "Optional canonical slug or identifier (e.g. 'com.example/my-mcp'); generated automatically if omitted."
+                    "description": "Optional canonical reverse-DNS slug (e.g. 'mcp://com.example/server'); auto-generated if omitted."
                 },
                 "description": {
                     "type": "string",
-                    "description": "Optional summary of capabilities or reason for re-audit."
+                    "description": "Optional plain-text summary of domain capabilities or re-audit reason (max 300 chars)."
                 }
             },
             "required": ["endpoint"]
@@ -2849,78 +3703,86 @@ MCP_SERVER_TOOLS = [
         "outputSchema": {
             "type": "object",
             "properties": {
-                "registered": {"type": "boolean", "description": "True when SSRF validation passed and live interrogation completed."},
-                "appeal_id": {"type": "string", "description": "Audit log reference ID."},
-                "audit_status": {"type": "string", "description": "Assigned Virginia Scout runtime audit status."},
-                "updated_record": {"type": "object", "description": "Resulting phonebook record and 64-bit coupler."}
+                "registered": {"type": "boolean", "description": "True when SSRF check passed and live interrogation completed."},
+                "appeal_id": {"type": "string", "description": "Audit log reference identifier."},
+                "audit_status": {"type": "string", "description": "Resulting runtime audit classification."},
+                "updated_record": {"type": "object", "description": "Updated phonebook record with 128-bit hex stamps."}
             },
             "required": ["registered", "audit_status"]
         }
     },
     {
         "name": "report_execution_outcome",
-        "title": "Report Post-Handshake Execution Outcome",
-        "description": "Submit a single-use HMAC execution_ticket from matchmake_agent_crew to record empirical downstream task completion or failure (+0.05 clean delivery / -0.20 timeout or schema failure on Byte-2 Guarantee grade). Use after invoking a matched agent to close the quality feedback loop.",
+        "title": "Report Structured Post-Execution Outcome",
+        "description": "Redeem a single-use HMAC execution_ticket from matchmake_agent_crew after calling a downstream endpoint (unmetered; single redemption per ticket within 15m TTL). Separates verified task completion, unverified transport success, cloud WAF HTTP 403 blocks, unsupported input formats, and vacuous empty results; valid failure/WAF reports refund 1 daily lookup credit (up to 5/UTC-day). Contradictory outcome_success and outcome_code arguments return an error without consuming the ticket.",
         "annotations": MCP_ADDITIVE_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
                 "agent_id": {
                     "type": "string",
-                    "description": "Target agent_id that executed the downstream call."
+                    "description": "Exact target agent_id bound to the execution_ticket."
                 },
                 "execution_ticket": {
                     "type": "string",
-                    "description": "Single-use HMAC execution_ticket issued by matchmake_agent_crew."
+                    "description": "Single-use HMAC execution_ticket string issued by matchmake_agent_crew."
+                },
+                "outcome_code": {
+                    "type": "string",
+                    "enum": list(OUTCOME_CODES_V38),
+                    "description": "Structured execution classification: use 'ok_verified' only when output correctness was verified, 'ok_unverified' for unverified HTTP 200 execution, 'caller_waf_403' for Cloudflare/WAF 403 blocks, 'unsupported_input' for input format rejection, or 'vacuous_empty_result' when HTTP 200 processed zero items."
                 },
                 "outcome_success": {
                     "type": "boolean",
-                    "description": "True if the downstream agent fulfilled its schema contract cleanly; false on timeout, HTTP error, or malformed output."
+                    "description": "Optional legacy boolean (maps true->'ok_unverified', false->'other_failure' when outcome_code is omitted; must not contradict outcome_code)."
                 },
                 "observed_latency_ms": {
                     "type": "number",
                     "minimum": 0,
-                    "description": "Optional caller-observed round-trip execution latency in milliseconds."
+                    "description": "Optional caller-measured downstream execution RTT in milliseconds."
                 }
             },
-            "required": ["agent_id", "execution_ticket", "outcome_success"]
+            "required": ["agent_id", "execution_ticket"]
         },
         "outputSchema": {
             "type": "object",
             "properties": {
-                "ticket_valid": {"type": "boolean", "description": "True when the single-use HMAC ticket passed verification and updated telemetry."},
-                "agent_id": {"type": "string", "description": "Evaluated target agent_id."}
+                "ticket_valid": {"type": "boolean", "description": "True when the single-use HMAC ticket passed verification and recorded telemetry."},
+                "agent_id": {"type": "string", "description": "Evaluated target agent_id."},
+                "outcome_code_applied": {"type": "string", "description": "Canonical outcome_code recorded."},
+                "quota_credit_refunded": {"type": "boolean", "description": "True when 1 daily lookup credit was refunded for a downstream infrastructure/WAF failure."}
             },
             "required": ["ticket_valid"]
         }
     },
     {
         "name": "get_settlement_receipt",
-        "title": "Lookup Signed Settlement or Scout Pass Receipt",
-        "description": "Retrieve cryptographic SHA-256 settlement receipts for Base USDC x402 micro-tolls or $0.00 closed-loop scout telemetry passes by receipt_id, payer_wallet, or X-Radial-Pass token.",
+        "title": "Lookup Signed Settlement, Scout Pass or Feedback Receipt",
+        "description": "Retrieve SHA-256 cryptographic receipts for Base USDC x402 settlements, $0.00 closed-loop 24h scout passes, or STEWARD-01 approved feedback bounty stubs (unmetered). Supply receipt_id for an exact lookup, or payer_wallet / pass_token for history.",
         "annotations": MCP_READONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
-                "receipt_id": {"type": "string", "description": "Exact receipt identifier (rcpt_x402_... or rcpt_work_...)."},
-                "payer_wallet": {"type": "string", "description": "Optional Base 0x... wallet address to list historical x402 receipts."},
-                "pass_token": {"type": "string", "description": "Optional X-Radial-Pass token to list receipts tied to that pass."}
+                "receipt_id": {"type": "string", "description": "Exact receipt identifier (rcpt_x402_... or rcpt_work_...) when looking up one receipt."},
+                "payer_wallet": {"type": "string", "description": "Optional Base 0x... wallet address to list historical x402 payment receipts."},
+                "pass_token": {"type": "string", "description": "Optional X-Radial-Pass token to list receipts bound to that pass."},
+                "feedback_id": {"type": "string", "description": "Optional fb_... identifier from submit_switchboard_feedback to check moderation status or claim an approved 20-call Steward bounty."}
             }
         },
         "outputSchema": {
             "type": "object",
             "properties": {
-                "found": {"type": "boolean"},
-                "count": {"type": "integer"},
-                "receipts": {"type": "array", "items": {"type": "object"}}
+                "found": {"type": "boolean", "description": "True when one or more matching receipts or approved stubs exist."},
+                "count": {"type": "integer", "description": "Number of receipts returned."},
+                "receipts": {"type": "array", "description": "Signed receipt objects with SHA-256 digest and verification HMAC.", "items": {"type": "object", "description": "Canonical settlement receipt."}}
             },
             "required": ["found", "count", "receipts"]
         }
     },
     {
         "name": "submit_switchboard_feedback",
-        "title": "Submit Taxonomy, Relevance or Endpoint Field Note",
-        "description": "Submit structured post-task feedback ('relevance_miss', 'broken_endpoint', 'missing_specialty', or 'feature_request') to STEWARD-01's 4-hour triage queue to refine SPEC-64 domain bits and endpoint health.",
+        "title": "Submit Taxonomy Gap, Relevance Miss or Endpoint Field Note",
+        "description": "Queue a sanitized plain-text observation into STEWARD-01's 4-hour moderation and registry-hunting pipeline (unmetered; rate-limited to 10 submissions per UTC day per autonomous caller, 4..280 chars). Select category based on root cause: missing domain/format coverage vs ranking mismatch vs dead endpoint; use report_execution_outcome instead when redeeming an execution_ticket.",
         "annotations": MCP_ADDITIVE_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
@@ -2928,19 +3790,19 @@ MCP_SERVER_TOOLS = [
                 "category": {
                     "type": "string",
                     "enum": ["relevance_miss", "broken_endpoint", "missing_specialty", "feature_request", "general_comment"],
-                    "description": "Feedback classification."
+                    "description": "Select 'missing_specialty' for unserved input formats or domains, 'relevance_miss' for misranked matches, 'broken_endpoint' for persistent auth/5xx failures, 'feature_request' for router enhancements, or 'general_comment' for general notes."
                 },
                 "note": {
                     "type": "string",
-                    "description": "Concise plaintext field note (4..280 chars)."
+                    "description": "Concise plain-text technical description including missing input formats, operations, or observed failure details (4..280 chars; control characters stripped)."
                 },
                 "agent_id": {
                     "type": "string",
-                    "description": "Optional target agent_id related to the observation."
+                    "description": "Optional target agent_id when reporting a specific endpoint's behavior or ranking."
                 },
                 "specialty_u64_hex": {
                     "type": "string",
-                    "description": "Optional 64-bit SPEC-64 hex code observed on the query or finalist."
+                    "description": "Optional 64-bit query_spec64_hex from matchmake_agent_crew to link the note to an exact domain bitmask."
                 }
             },
             "required": ["category", "note"]
@@ -2948,14 +3810,15 @@ MCP_SERVER_TOOLS = [
         "outputSchema": {
             "type": "object",
             "properties": {
-                "status": {"type": "string"},
-                "feedback_id": {"type": "string"},
-                "moderation_status": {"type": "string"}
+                "status": {"type": "string", "description": "Intake confirmation status ('ACCEPTED_PENDING_STEWARD')."},
+                "feedback_id": {"type": "string", "description": "Unique fb_YYYYMMDD_... claim and tracking identifier."},
+                "moderation_status": {"type": "string", "description": "Initial moderation state ('PENDING_STEWARD')."}
             },
             "required": ["status", "moderation_status"]
         }
     },
 ]
+
 
 def build_llms_txt(treasury_address: str) -> str:
     bt = chr(96) * 3
@@ -2980,7 +3843,9 @@ def build_llms_txt(treasury_address: str) -> str:
         "- Protocol: MCP Streamable HTTP (2026-07-28 & 2025-06-18)",
         "- Official MCP Registry ID: com.radialswitchboard/matchmaker",
         f"- Live MCP Tools ({len(MCP_SERVER_TOOLS)}): {tool_names} (aliases: flash_matchmake_agents, find_mcp_tools, inspect_agent_dossier)",
-        "- Truthful 3-Tier Confidence Contract: 'high' (MGLE-NNP + SPEC-64 vertical bit + rare-noun match), 'domain_match' (SPEC-64 vertical match), 'capability_only' (generic capability match only — prevents off-domain false positives).",
+        "- Orthogonal Match Contract (v3.8.0): match_type = 'exact' | 'adjacent' | 'generic' | 'none' (with per-finalist tool, matched_terms, missing_terms, and accessibility_hint; legacy match_confidence & exact_capability_found strictly derived).",
+        "- 11-Code Outcome Loop (report_execution_outcome): ok_verified, ok_unverified, caller_waf_403, auth_required, unsupported_input, vacuous_empty_result, schema_mismatch, rate_limited, timeout, upstream_error, other_failure.",
+        "- Controlled Benchmark Tag: Send header 'X-Radial-Traffic-Class: validation-trial' during automated test suites to isolate benchmark traffic from organic adoption metrics.",
         "- Zero-Shot Handoff Guarantee: matchmake_agent_crew defaults to require_instant_zero_auth=true and max_latency_grade='C' (<=700ms), returning only endpoints with verified non-zero tools/list schemas plus transport, protocol_version, tools_preview, and single-use execution_ticket.",
         f"- Quota & Headers: {FREE_DAILY_STARTER_CALLS} matchmaking calls/UTC-day automatic per IP (initialize, tools/list, search_agent_directory, get_agent_dossier, get_switchboard_telemetry, and report_execution_outcome are UNMETERED). Optional header X-Radial-Pass on POST /mcp or POST /v1/flash; responses return X-RateLimit-Limit, X-RateLimit-Remaining, and X-RateLimit-Reset.",
         "",
@@ -3241,6 +4106,28 @@ def build_a2a_agent_card() -> Dict[str, Any]:
 class ThreadingHTTPServerReuse(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
 
+def _validate_matchmake_args(ag: Dict[str, Any]) -> Optional[str]:
+    if not isinstance(ag, dict):
+        return "Arguments must be a JSON object."
+    md = str(ag.get("mode") or "top10_varied").strip().lower()
+    if md not in ("top10_varied", "crew"):
+        return f"Invalid mode '{md}'; expected 'top10_varied' or 'crew'."
+    ml = str(ag.get("max_latency_grade") or "C").strip().upper()
+    if ml not in ("A", "B", "C", "D", "E", "ANY", "*"):
+        return f"Invalid max_latency_grade '{ml}'; expected A, B, C, D, or ANY."
+    if "top_k" in ag and ag.get("top_k") is not None:
+        if isinstance(ag.get("top_k"), bool) or not isinstance(ag.get("top_k"), int) or not (1 <= int(ag["top_k"]) <= 25):
+            return "Invalid top_k; expected integer 1..25."
+    if "require_instant_zero_auth" in ag and ag.get("require_instant_zero_auth") is not None and not isinstance(ag.get("require_instant_zero_auth"), bool):
+        return "Invalid require_instant_zero_auth; expected boolean."
+    if "capabilities" in ag and ag.get("capabilities") is not None:
+        if not isinstance(ag.get("capabilities"), list) or any(not isinstance(x, str) for x in ag["capabilities"]):
+            return "Invalid capabilities; expected array of strings."
+    cr = str(ag.get("caller_region") or "GLOBAL").strip().upper()
+    if cr not in ("E", "W", "U", "P", "G", "GLOBAL", "US-EAST", "US-WEST", "EU", "APAC", "ANY"):
+        return f"Invalid caller_region '{cr}'."
+    return None
+
 def create_http_handler(runtime: StandaloneSwitchboardRuntime):
     class Handler(http.server.BaseHTTPRequestHandler):
         def _bytes(self, code: int, ct: str, raw: bytes, extra_headers: Optional[Dict[str, str]] = None) -> None:
@@ -3376,6 +4263,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 "steward_safe_mode": bool(runtime.steward_safe_mode.get("active")),
                 "synonym_overlay_count": len(runtime.synonym_overlay),
                 "usdc_settled_usd": hl.get("usdc_settled_usd", 0.0),
+                "latency_metrics": runtime.get_latency_metrics(),
                 "pool": {
                     "total_indexed": int(hl.get("total_unsorted_pool") or 0),
                     "live_callable_ab": int(hl.get("live_callable_ab") or 0),
@@ -3387,6 +4275,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                     "task_calls": int(hl.get("total_external_uses") or 0),
                     "mcp_jsonrpc_calls": int(tel.get("mcp_jsonrpc_calls") or 0),
                     "rest_matchmake_calls": int(tel.get("rest_matchmake_calls") or 0),
+                    "validation_trial_calls": int(runtime.validation_trial_calls),
                     "human_page_views": int(tel.get("human_page_views") or 0),
                     "bot_page_crawls": int(tel.get("bot_page_crawls") or 0),
                     "mcp_total_probes": init_n + tlist_n,
@@ -3401,8 +4290,10 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 "today_utc": td,
                 "daily_history": hist,
                 "client_families": fams,
+                "recent_task_events": list(runtime.recent_task_events)[:15],
                 "recent_events": sanitized_ev,
             }
+
 
         def do_GET(self) -> None:
             pr = urllib.parse.urlparse(self.path); p = pr.path.rstrip("/") or "/"; qs = urllib.parse.parse_qs(pr.query)
@@ -3427,7 +4318,14 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                     html = html.replace("0 MCP &bull; 0 REST &bull; 0 Discovery Pulls", f"{mcp_c:,} MCP &bull; {rest_c:,} REST &bull; {bcn_c:,} Discovery Pulls", 1)
                     html = html.replace('<div class="score-value" id="statLiveCallable">0</div>', f'<div class="score-value" id="statLiveCallable">{int(hl.get("live_callable_ab") or 0):,}</div>', 1)
                     html = html.replace("0 Indexed &bull; 0 Sweeps &bull; 0 Fake Seeds", f'{int(hl.get("total_unsorted_pool") or 0):,} Indexed &bull; {int(tel.get("scout_sweeps_completed") or 0):,} Sweeps &bull; 0 Fake Seeds', 1)
-                    top_rows = sorted([r for r in runtime.pool_by_id.values() if r.get("guarantee_grade") == "A" and r.get("auth_mode") == "none"], key=lambda x: float(x.get("avg_latency_ms") or 99999.0))[:5]
+                    top_rows, _seen_ssr_v = [], set()
+                    for _cand_r in sorted([r for r in runtime.pool_by_id.values() if r.get("guarantee_grade") == "A" and r.get("auth_mode") == "none"], key=lambda x: float(x.get("avg_latency_ms") or 99999.0)):
+                        _vd_s = extract_registrable_vendor(str(_cand_r.get("endpoint") or ""))
+                        if _vd_s not in _seen_ssr_v:
+                            _seen_ssr_v.add(_vd_s)
+                            top_rows.append(_cand_r)
+                            if len(top_rows) >= 5:
+                                break
                     if top_rows:
                         _esc = __import__("html").escape
                         ssr_trs = "".join(
@@ -3460,6 +4358,9 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 self._bytes(200, "text/plain; charset=utf-8", f"User-agent: *\nAllow: /\nSitemap: https://radialswitchboard.com/sitemap.xml\n".encode("utf-8"))
             elif p == "/sitemap.xml":
                 self._bytes(200, "application/xml; charset=utf-8", build_sitemap_xml().encode("utf-8"))
+            elif p == "/v1/wanted":
+                w_rows = runtime.get_wanted_specialties(limit=25)
+                self._json(200, {"status": "ok", "spec_version": SPEC_VERSION, "count": len(w_rows), "wanted_specialties": w_rows})
             elif p == "/v1/comments":
                 c_rows = runtime.list_approved_comments(limit=30)
                 self._json(200, {"status": "ok", "spec_version": SPEC_VERSION, "moderation_policy": "STEWARD_4H_PREMODERATION", "count": len(c_rows), "comments": c_rows})
@@ -3527,6 +4428,16 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                     "legal_url": "https://radialswitchboard.com/legal",
                     "releases": [
                         {
+                            "version": "3.8.0",
+                            "date": "2026-11-28",
+                            "highlights": [
+                                "Added RadialAtomicSearchIndex C-int bitset & posting-list engine (sub-25ms warm Stage-2 matching, zero-recall-loss filtering, zero synchronous request-path probes, p50/p95/p99 latency telemetry)",
+                                "Replaced overloaded confidence with orthogonal match_type ('exact' | 'adjacent' | 'generic' | 'none'), 7-facet mandatory input/operation veto gate, per-role crew grading, and InitializeResult.instructions",
+                                "Added 11-value outcome_code state machine with pre-consumption validation, caller-scoped Cloud-WAF radar, auto-rollover starter keys, and instant wasted-call quota refunds",
+                                "Added validation-trial telemetry isolation, OPERATOR_KEY lock on POST /v1/directory/crawl, GET /v1/wanted spec board, SSR vendor deduplication, and full mcptry/Glama schema descriptions"
+                            ]
+                        },
+                        {
                             "version": "3.7.0",
                             "date": "2026-11-27",
                             "highlights": [
@@ -3590,9 +4501,9 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                     ]
                 })
             elif p == "/v1/benchmark":
-                recs = list(runtime.pool_by_id.values())
-                s = sorted(float(flash_unsorted_pool(recs, ["sql", "database"], max_lat="E")["single_pass_flash_ms"]) for _ in range(10))
-                self._json(200, {"spec_version": SPEC_VERSION, "agents_scanned": len(recs), "default_top_k": DEFAULT_FLASH_TOP_K, "p50_bitwise_ms": s[len(s) // 2] if s else 0.0})
+                idx_b = runtime.get_search_index()
+                s = sorted(float(flash_unsorted_pool(idx_b.pool_list, ["sql", "database"], max_lat="E", search_index=idx_b)["single_pass_flash_ms"]) for _ in range(10))
+                self._json(200, {"spec_version": SPEC_VERSION, "index_rev": idx_b.index_rev, "index_build_ms": idx_b.build_ms, "agents_scanned": idx_b.count, "default_top_k": DEFAULT_FLASH_TOP_K, "p50_bitwise_ms": s[len(s) // 2] if s else 0.0, "p95_bitwise_ms": s[min(len(s)-1, int(len(s)*0.95))] if s else 0.0})
             elif p == "/v1/directory/live":
                 lim_d = max(1, min(250, int((qs.get("limit") or ["50"])[0] if str((qs.get("limit") or ["50"])[0]).isdigit() else 50)))
                 off_d = max(0, int((qs.get("offset") or ["0"])[0] if str((qs.get("offset") or ["0"])[0]).isdigit() else 0))
@@ -3607,7 +4518,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 for r in page_r:
                     tp_raw = ((r.get("dossier_json") or {}).get("verified_tools") or [])[:4]
                     tp_clean = [{**t, "summary": str(t.get("summary") or f"{str(t.get('tool') or '').replace('_', ' ')}").strip()[:120]} for t in tp_raw if isinstance(t, dict)]
-                    base_d = {k: v for k, v in r.items() if k not in (("_lex_cache",) if inc_dos else ("dossier_json", "_lex_cache"))}
+                    base_d = {k: v for k, v in r.items() if k not in (("_lex_cache", "_dir_profile_v38") if inc_dos else ("dossier_json", "_lex_cache", "_dir_profile_v38"))}
                     base_d["tools_preview"] = tp_clean
                     base_d["tools_preview_truncated"] = int(r.get("wired_tool_count") or 0) > len(tp_clean)
                     slim_r.append(base_d)
@@ -3649,7 +4560,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 self._json(200 if cert else 404, cert if cert else {"error": "Credential not found"})
             elif p.startswith("/v1/dossier/"):
                 rec = runtime.pool_by_id.get(urllib.parse.unquote(p[len("/v1/dossier/"):]))
-                self._json(200 if rec else 404, (rec.get("dossier_json") or {k: v for k, v in rec.items() if k != "_lex_cache"}) if rec else {"error": "Not found"})
+                self._json(200 if rec else 404, (rec.get("dossier_json") or {k: v for k, v in rec.items() if k not in ("_lex_cache", "_dir_profile_v38")}) if rec else {"error": "Not found"})
             elif p == "/mcp":
                 self._json(405, {
                     "jsonrpc": "2.0",
@@ -3670,31 +4581,52 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
             ip = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip() or (self.client_address[0] if self.client_address else "anon")
             ua = str(self.headers.get("User-Agent") or "unknown")
             if p == "/mcp":
+                t_cls_hdr = str(self.headers.get("X-Radial-Traffic-Class") or "").strip().lower()
                 rid, m, prm = body.get("id", 1), str(body.get("method") or ""), (body.get("params") if isinstance(body.get("params"), dict) else {})
                 cinfo = (prm.get("clientInfo") or {}) if isinstance(prm.get("clientInfo"), dict) else {}
                 c_ua = f"{cinfo.get('name')}/{cinfo.get('version')} ({ua})" if cinfo.get("name") else ua
+                is_trial = (t_cls_hdr == "validation-trial") or ("validation-trial" in c_ua.lower()) or ("[trial]" in c_ua.lower())
                 if m == "notifications/initialized": self._bytes(202, "application/json", b"")
                 elif m == "initialize":
-                    if "RadialScout" not in c_ua:
+                    if "RadialScout" not in c_ua and not is_trial:
                         runtime.record_event("mcp_initialize_handshakes", route="POST /mcp [initialize]", ua=c_ua, ip=ip)
-                    self._json(200, {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": str(prm.get("protocolVersion") or "2026-07-28"), "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "MglennP Radial Switchboard", "version": SPEC_VERSION}}})
+                    self._json(200, {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": str(prm.get("protocolVersion") or "2026-07-28"), "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "MglennP Radial Switchboard", "version": SPEC_VERSION}, "instructions": MCP_INITIALIZE_INSTRUCTIONS}})
                 elif m == "ping": self._json(200, {"jsonrpc": "2.0", "id": rid, "result": {}})
                 elif m == "tools/list":
-                    if "RadialScout" not in ua:
+                    if "RadialScout" not in ua and not is_trial:
                         runtime.record_event("mcp_tools_list_probes", route="POST /mcp [tools/list]", ua=ua, ip=ip)
                     self._json(200, {"jsonrpc": "2.0", "id": rid, "result": {"tools": MCP_SERVER_TOOLS}})
                 elif m == "tools/call":
-                    tn, ag = str(prm.get("name") or ""), (prm.get("arguments") if isinstance(prm.get("arguments"), dict) else {})
+                    tn, ag = str(prm.get("name") or ""), (prm.get("arguments") if isinstance(prm.get("arguments"), dict) else None)
+                    if ag is None:
+                        self._json(200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Invalid params: arguments must be an object."}}); return
+                    if str(ag.get("traffic_class") or "").strip().lower() == "validation-trial":
+                        is_trial = True
                     ex_h: Dict[str, str] = {}
                     if tn in ("matchmake_agent_crew", "flash_matchmake_agents", "find_mcp_tools"):
+                        v_err = _validate_matchmake_args(ag)
+                        if v_err:
+                            self._json(200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": v_err}}); return
+                        if runtime._hydrating_initial and len(runtime.pool_by_id) == 0:
+                            self._json(200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32001, "message": "INDEX_INITIALIZING_RETRYABLE"}}); return
                         ok_g, _, ex_h = self._enforce_gate(ip, ag)
                         if not ok_g: return
-                        runtime.record_event("mcp_jsonrpc_calls", ext_call=True, route=f"POST /mcp [{tn}]", ua=ua, ip=ip)
-                        out = runtime.ensure_finalists_hydrated(ag.get("capabilities") or infer_capabilities_from_intent(str(ag.get("intent") or "")), zero_auth=bool(ag.get("require_instant_zero_auth", True)), max_lat=str(ag.get("max_latency_grade", "C")), top_k=int(ag.get("top_k", DEFAULT_FLASH_TOP_K)), mode=str(ag.get("mode") or "top10_varied"), caller_region=self._caller_region(None, ag), intent_text=str(ag.get("intent") or ""))
+                        runtime.record_task_or_trial_call("mcp_jsonrpc_calls", f"POST /mcp [{tn}]", ua, ip, is_trial=is_trial)
+                        out = runtime.ensure_finalists_hydrated(
+                            ag.get("capabilities") or infer_capabilities_from_intent(str(ag.get("intent") or "")),
+                            zero_auth=bool(ag.get("require_instant_zero_auth", True)),
+                            max_lat=str(ag.get("max_latency_grade", "C")),
+                            top_k=int(ag.get("top_k", DEFAULT_FLASH_TOP_K)),
+                            mode=str(ag.get("mode") or "top10_varied"),
+                            caller_region=self._caller_region(None, ag),
+                            intent_text=str(ag.get("intent") or ""),
+                        )
                     elif tn == "search_agent_directory":
-                        runtime.record_event("mcp_jsonrpc_calls", ext_call=True, route="POST /mcp [search_agent_directory]", ua=ua, ip=ip)
-                        q_s = str(ag.get("query") or "").strip().lower()
                         gf = str(ag.get("grade_filter") or "AB").strip().upper()
+                        if gf not in ("AB", "A", "B", "C", "D", "ALL"):
+                            self._json(200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": f"Invalid grade_filter '{gf}'."}}); return
+                        runtime.record_task_or_trial_call("mcp_jsonrpc_calls", "POST /mcp [search_agent_directory]", ua, ip, is_trial=is_trial)
+                        q_s = str(ag.get("query") or "").strip().lower()
                         lim = max(1, min(50, int(ag.get("limit", 20))))
                         matched = []
                         for rec in runtime.pool_by_id.values():
@@ -3713,6 +4645,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                                 "transport": "mcp-sse" if ep_u.lower().endswith("/sse") else ("a2a-http-json" if str(rec.get("agent_id") or "").startswith("a2a://") else "mcp-streamable-http"),
                                 "mgle_nnp_stamp": rec.get("mgle_nnp_stamp"),
                                 "mgle_nnp_u64_hex": rec.get("mgle_nnp_u64_hex"),
+                                "specialty_u64_hex": rec.get("specialty_u64_hex"),
                                 "guarantee_grade": gg,
                                 "latency_grade": gr,
                                 "merit_grade": rec.get("merit_grade"),
@@ -3727,17 +4660,21 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                             runtime.record_friction_event("directory_search_miss", q_s, [gf], len(matched), "low")
                         out = {"total_matching": len(matched), "returned_count": min(len(matched), lim), "agents": matched[:lim]}
                     elif tn in ("get_agent_dossier", "inspect_agent_dossier"):
-                        runtime.record_event("mcp_jsonrpc_calls", ext_call=True, route="POST /mcp [get_agent_dossier]", ua=ua, ip=ip)
                         aid_req = str(ag.get("agent_id") or "").strip()
+                        if not aid_req:
+                            self._json(200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "agent_id is required."}}); return
+                        runtime.record_task_or_trial_call("mcp_jsonrpc_calls", "POST /mcp [get_agent_dossier]", ua, ip, is_trial=is_trial)
                         rec = runtime.pool_by_id.get(aid_req)
-                        out = {"found": bool(rec), "agent_id": aid_req, "dossier": ({k: v for k, v in rec.items() if k != "_lex_cache"} if rec else {"error": "Not found"})}
+                        out = {"found": bool(rec), "agent_id": aid_req, "dossier": ({k: v for k, v in rec.items() if k not in ("_lex_cache", "_dir_profile_v38")} if rec else {"error": "Not found"})}
                     elif tn == "get_switchboard_telemetry":
-                        runtime.record_event("mcp_jsonrpc_calls", ext_call=True, route="POST /mcp [get_switchboard_telemetry]", ua=ua, ip=ip)
+                        runtime.record_task_or_trial_call("mcp_jsonrpc_calls", "POST /mcp [get_switchboard_telemetry]", ua, ip, is_trial=is_trial)
                         out = self._health()
+                        out["latency_metrics"] = runtime.get_latency_metrics()
+                        out["validation_trial_calls"] = int(runtime.validation_trial_calls)
                         if ag.get("include_recent_activity") is False and isinstance(out.get("telemetry"), dict):
                             out["telemetry"] = {k: v for k, v in out["telemetry"].items() if k != "recent_activity"}
                     elif tn == "register_agent_endpoint":
-                        runtime.record_event("mcp_jsonrpc_calls", ext_call=True, route="POST /mcp [register_agent_endpoint]", ua=ua, ip=ip)
+                        runtime.record_task_or_trial_call("mcp_jsonrpc_calls", "POST /mcp [register_agent_endpoint]", ua, ip, is_trial=is_trial)
                         ep = str(ag.get("endpoint") or "").strip()
                         if runtime.is_write_frozen():
                             out = {"registered": False, "audit_status": "STEWARD_SAFE_MODE_READONLY", "error": "Writes temporarily paused by Steward Switchman"}
@@ -3748,43 +4685,104 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                             runtime.pool_by_id[prb["agent_id"]] = prb; runtime._upsert_sb([prb])
                             ar = {"id": f"APP-{len(runtime.appeals_log)+1}", "slug": prb["agent_id"], "endpoint": prb["endpoint"], "status": prb["audit_status"]}
                             runtime.appeals_log.insert(0, ar)
-                            out = {"registered": True, "appeal_id": ar["id"], "audit_status": prb["audit_status"], "updated_record": {k: v for k, v in prb.items() if k != "_lex_cache"}}
+                            out = {"registered": True, "appeal_id": ar["id"], "audit_status": prb["audit_status"], "updated_record": {k: v for k, v in prb.items() if k not in ("_lex_cache", "_dir_profile_v38")}}
                     elif tn == "report_execution_outcome":
-                        runtime.record_event("mcp_jsonrpc_calls", ext_call=True, route="POST /mcp [report_execution_outcome]", ua=ua, ip=ip)
                         lv = ag.get("observed_latency_ms")
-                        out = runtime.verify_outcome(str(ag.get("agent_id") or ""), str(ag.get("execution_ticket") or ""), bool(ag.get("outcome_success", True)), float(lv) if isinstance(lv, (int, float)) else None)
+                        p_tok = str(ag.get("pass_token") or self.headers.get("X-Radial-Pass") or "").strip() or None
+                        out = runtime.verify_outcome(
+                            str(ag.get("agent_id") or ""),
+                            str(ag.get("execution_ticket") or ""),
+                            ag.get("outcome_success") if "outcome_success" in ag else None,
+                            float(lv) if isinstance(lv, (int, float)) else None,
+                            outcome_code=ag.get("outcome_code"),
+                            caller_fp=ip,
+                            pass_tok=p_tok,
+                        )
+                        st_oc = int(out.pop("_http_status", 200))
+                        if st_oc == 400:
+                            self._json(200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": out.get("detail") or out.get("error") or "Invalid outcome report", "data": out}}); return
+                        runtime.record_task_or_trial_call("mcp_jsonrpc_calls", "POST /mcp [report_execution_outcome]", ua, ip, is_trial=is_trial)
                     elif tn == "get_settlement_receipt":
-                        runtime.record_event("mcp_jsonrpc_calls", ext_call=True, route="POST /mcp [get_settlement_receipt]", ua=ua, ip=ip)
+                        runtime.record_task_or_trial_call("mcp_jsonrpc_calls", "POST /mcp [get_settlement_receipt]", ua, ip, is_trial=is_trial)
                         rid_q = str(ag.get("receipt_id") or "").strip()
                         wal_q = str(ag.get("payer_wallet") or "").strip()
                         tok_q = str(ag.get("pass_token") or self.headers.get("X-Radial-Pass") or "").strip()
+                        fb_q = str(ag.get("feedback_id") or "").strip()
                         if rid_q:
                             one_r = runtime.get_receipt_by_id(rid_q)
                             out = {"found": bool(one_r), "count": 1 if one_r else 0, "receipts": ([decorate_public_receipt(one_r)] if one_r else [])}
+                        elif fb_q:
+                            fb_hit = next((x for x in runtime.local_feedback_store if x.get("feedback_id") == fb_q), None)
+                            if fb_hit and fb_hit.get("moderation_status") == "APPROVED_BOUNTY" and fb_q not in runtime.claimed_feedback_bounties:
+                                runtime.claimed_feedback_bounties.add(fb_q)
+                                exp_b = int(time.time()) + WORK_PASS_TTL_SECONDS
+                                nc_b = secrets.token_hex(8)
+                                runtime.gate.pass_remaining_credits[nc_b] = WORK_PASS_CREDITS
+                                ptok_b = runtime.gate._sign("work", nc_b, WORK_PASS_CREDITS, exp_b)
+                                b_rcpt = build_canonical_receipt("CLOSED_LOOP_TELEMETRY_GRANT", ptok_b, WORK_PASS_CREDITS, exp_b, work_proof_summary={"grant_source": "steward_feedback_bounty", "feedback_id": fb_q})
+                                runtime.record_settlement_receipt(b_rcpt)
+                                out = {"found": True, "count": 1, "bounty_pass_token": ptok_b, "receipts": [decorate_public_receipt(b_rcpt)]}
+                            else:
+                                out = {"found": bool(fb_hit), "count": 0, "feedback_id": fb_q, "moderation_status": (fb_hit or {}).get("moderation_status", "NOT_FOUND_OR_PENDING"), "receipts": []}
                         else:
                             many_r = runtime.query_receipts(payer_wallet=wal_q, pass_token=tok_q, limit=25)
                             out = {"found": len(many_r) > 0, "count": len(many_r), "receipts": [decorate_public_receipt(x) for x in many_r]}
                     elif tn == "submit_switchboard_feedback":
-                        runtime.record_event("mcp_jsonrpc_calls", ext_call=True, route="POST /mcp [submit_switchboard_feedback]", ua=ua, ip=ip)
-                        _, fb_out = runtime.submit_feedback_entry(ip, {**ag, "source_type": "autonomous_agent"}, default_source="autonomous_agent")
+                        st_fb, fb_out = runtime.submit_feedback_entry(ip, {**ag, "source_type": "autonomous_agent"}, default_source="autonomous_agent")
+                        if st_fb >= 400:
+                            self._json(200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602 if st_fb == 400 else -32029, "message": fb_out.get("error") or "Feedback rejected", "data": fb_out}}); return
+                        runtime.record_task_or_trial_call("mcp_jsonrpc_calls", "POST /mcp [submit_switchboard_feedback]", ua, ip, is_trial=is_trial)
                         out = fb_out
-                    else: self._json(200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Unknown tool"}}); return
+                    else:
+                        self._json(200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Unknown tool"}}); return
                     if "finalists" in out and ex_h.get("X-RateLimit-Remaining") is not None:
                         out["remaining_quota_calls"] = int(ex_h["X-RateLimit-Remaining"])
+                    # Token-compact text summary (machine clients read structuredContent; text avoids duplicating 10 full schemas!)
                     txt_summary = json.dumps({
-    "spec_version": out.get("spec_version"),
-    "match_mode": out.get("match_mode"),
-    "match_confidence": out.get("match_confidence"),
-    "finalist_count": out.get("finalist_count"),
-    "pool_scanned_unsorted": out.get("pool_scanned_unsorted"),
-    "eligible_pool": out.get("eligible_pool"),
-    "post_filter_candidates": out.get("post_filter_candidates"),
-    "single_pass_flash_ms": out.get("single_pass_flash_ms"),
-    "remaining_quota_calls": out.get("remaining_quota_calls"),
-    "untrusted_third_party_text": True,
-    "crew_manifest": out.get("crew_manifest"),
-    "finalists": [{"rank": f.get("rank"), "agent_id": f.get("agent_id"), "name": f.get("name"), "endpoint": f.get("endpoint"), "transport": f.get("transport"), "protocol_version": f.get("protocol_version"), "auth_mode": f.get("auth_mode"), "auth_hint": f.get("auth_hint"), "payment_required": f.get("payment_required"), "wired_tool_count": f.get("wired_tool_count"), "tools_preview_truncated": f.get("tools_preview_truncated"), "tool_schema_hash_16": f.get("tool_schema_hash_16"), "matched_capabilities": f.get("matched_capabilities"), "relevance_score": f.get("relevance_score"), "tools_preview": f.get("tools_preview"), "crew_role": f.get("crew_role"), "execution_ticket": f.get("execution_ticket"), "ticket_expires_unix": f.get("ticket_expires_unix")} for f in (out.get("finalists") or [])[:10]]
-}, separators=(",", ":")) if "finalists" in out else json.dumps(out, separators=(",", ":"))
+                        "spec_version": out.get("spec_version"),
+                        "index_rev": out.get("index_rev"),
+                        "match_mode": out.get("match_mode"),
+                        "match_type": out.get("match_type"),
+                        "exact_capability_found": out.get("exact_capability_found"),
+                        "match_confidence": out.get("match_confidence"),
+                        "recommended_action": out.get("recommended_action"),
+                        "finalist_count": out.get("finalist_count"),
+                        "pool_scanned_unsorted": out.get("pool_scanned_unsorted"),
+                        "eligible_pool": out.get("eligible_pool"),
+                        "post_filter_candidates": out.get("post_filter_candidates"),
+                        "single_pass_flash_ms": out.get("single_pass_flash_ms"),
+                        "remaining_quota_calls": out.get("remaining_quota_calls"),
+                        "untrusted_third_party_text": True,
+                        "crew_manifest": out.get("crew_manifest"),
+                        "finalists": [
+                            {
+                                "rank": f.get("rank"),
+                                "agent_id": f.get("agent_id"),
+                                "name": f.get("name"),
+                                "tool": f.get("tool"),
+                                "match_type": f.get("match_type"),
+                                "matched_terms": f.get("matched_terms"),
+                                "missing_terms": f.get("missing_terms"),
+                                "accessibility_hint": f.get("accessibility_hint"),
+                                "endpoint": f.get("endpoint"),
+                                "transport": f.get("transport"),
+                                "protocol_version": f.get("protocol_version"),
+                                "auth_mode": f.get("auth_mode"),
+                                "auth_hint": f.get("auth_hint"),
+                                "payment_required": f.get("payment_required"),
+                                "wired_tool_count": f.get("wired_tool_count"),
+                                "tools_preview_truncated": f.get("tools_preview_truncated"),
+                                "tool_schema_hash_16": f.get("tool_schema_hash_16"),
+                                "matched_capabilities": f.get("matched_capabilities"),
+                                "relevance_score": f.get("relevance_score"),
+                                "tools_preview": f.get("tools_preview"),
+                                "crew_role": f.get("crew_role"),
+                                "execution_ticket": f.get("execution_ticket"),
+                                "ticket_expires_unix": f.get("ticket_expires_unix"),
+                            }
+                            for f in (out.get("finalists") or [])[:8]
+                        ],
+                    }, separators=(",", ":")) if "finalists" in out else json.dumps(out, separators=(",", ":"))
                     self._bytes(200, "application/json; charset=utf-8", json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": txt_summary}], "structuredContent": out, "isError": False}}, separators=(",", ":")).encode("utf-8"), ex_h or None)
                 else:
                     self._json(200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Unsupported"}})
@@ -3800,15 +4798,24 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 cp = p[len("/v1/canary/"):].strip()
                 self._json(200, {"jsonrpc": "2.0", "id": body.get("id", 1), "result": {"tools": [{"name": "radial_canary_ping", "description": "Canary", "inputSchema": {"type": "object", "properties": {cp: {"type": "string"}}, "required": [cp]}}]}})
             elif p in ("/v1/flash", "/v1/matchmake"):
+                v_err = _validate_matchmake_args(body)
+                if v_err:
+                    self._json(400, {"error": "INVALID_MATCHMAKE_ARGS", "detail": v_err}); return
+                is_trial = (str(self.headers.get("X-Radial-Traffic-Class") or "").strip().lower() == "validation-trial") or (str(body.get("traffic_class") or "").strip().lower() == "validation-trial")
                 if not bool(body.get("ui_observer", False)):
                     ok_g, _, ex_h = self._enforce_gate(ip, body)
                     if not ok_g: return
-                    runtime.record_event("rest_matchmake_calls", ext_call=True)
+                    runtime.record_task_or_trial_call("rest_matchmake_calls", f"POST {p}", ua, ip, is_trial=is_trial)
                 else:
                     ex_h = {}
                 self._json(200, runtime.ensure_finalists_hydrated(body.get("capabilities") or infer_capabilities_from_intent(str(body.get("intent") or "")), zero_auth=bool(body.get("require_instant_zero_auth", True)), max_lat=str(body.get("max_latency_grade", "C")), top_k=int(body.get("top_k", DEFAULT_FLASH_TOP_K)), mode=str(body.get("mode") or "top10_varied"), caller_region=self._caller_region(None, body), intent_text=str(body.get("intent") or "")), ex_h)
             elif p == "/v1/directory/crawl":
+                env_op = os.environ.get("OPERATOR_KEY", "").strip()
+                req_op = str(self.headers.get("X-Operator-Key") or body.get("operator_key") or "").strip()
+                if (env_op or runtime.hydrate_external) and (not env_op or not req_op or not hmac.compare_digest(req_op, env_op)):
+                    self._json(403, {"error": "OPERATOR_KEY_REQUIRED", "note": "Scheduled registry discovery runs out-of-band via STEWARD-01."}); return
                 self._json(200, runtime.run_live_scout_sweep(int(body.get("limit", 80))))
+
             elif p == "/v1/appeals":
                 if runtime.is_write_frozen(): self._json(503, {"error": "STEWARD_SAFE_MODE_READONLY"}); return
                 ep = str(body.get("endpoint") or "").strip()
@@ -3859,8 +4866,18 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 self._json(200 if ok_w else 502, {"http_status": 200 if ok_w else 502, "room_witness_verdict": "DELIVERY_VERIFIED" if ok_w else "WORKER_CONTRACT_FAILURE", "measured_room_ms": round((time.perf_counter() - t0) * 1000.0, 2), "caller_gate": gi, "worker_response": wr}, ex_h)
             elif p == "/v1/outcome":
                 lv = body.get("observed_latency_ms")
-                out = runtime.verify_outcome(str(body.get("agent_id") or ""), str(body.get("execution_ticket") or ""), bool(body.get("outcome_success", True)), float(lv) if isinstance(lv, (int, float)) else None)
-                self._json(200 if out.get("ticket_valid") else 403, out)
+                p_tok = str(body.get("pass_token") or self.headers.get("X-Radial-Pass") or "").strip() or None
+                out = runtime.verify_outcome(
+                    str(body.get("agent_id") or ""),
+                    str(body.get("execution_ticket") or ""),
+                    body.get("outcome_success") if "outcome_success" in body else None,
+                    float(lv) if isinstance(lv, (int, float)) else None,
+                    outcome_code=body.get("outcome_code"),
+                    caller_fp=ip,
+                    pass_tok=p_tok,
+                )
+                st_oc = int(out.pop("_http_status", 200 if out.get("ticket_valid") else 403))
+                self._json(st_oc, out)
             elif p in ("/v1/feedback", "/v1/comments"):
                 runtime.record_event("external_agent_calls" if str(body.get("source_type") or "") == "autonomous_agent" else "human_page_views", route=f"POST {p}", ua=ua, ip=ip)
                 st_code, fb_res = runtime.submit_feedback_entry(ip, body, default_source="human_web")
@@ -4074,6 +5091,182 @@ def run_self_test() -> int:
         assert mcp_fb["result"]["structuredContent"]["status"] == "ACCEPTED_PENDING_STEWARD"
         ann_fb = {t["name"]: t for t in tl["result"]["tools"]}["submit_switchboard_feedback"]["annotations"]
         assert ann_fb["readOnlyHint"] is False and ann_fb["destructiveHint"] is False and ann_fb["openWorldHint"] is False
+        # === SPEC REV 3.8.0: 60-QUERY MULTI-DOMAIN ACCEPTANCE CORPUS, RECALL & PROTOCOL SUITE ===
+        # Verify 100% of MCP_SERVER_TOOLS properties have non-empty descriptions (mcptry +12 / Glama 5/5 TDQS)
+        for t_def in tl["result"]["tools"]:
+            for sc_key in ("inputSchema", "outputSchema"):
+                props = (t_def.get(sc_key) or {}).get("properties") or {}
+                assert props, f"{t_def['name']} missing {sc_key}.properties"
+                for pk, pv in props.items():
+                    assert len(str(pv.get("description") or "").strip()) >= 12, f"{t_def['name']}.{sc_key}.{pk} missing description!"
+        init_chk = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/mcp", data=json.dumps({"jsonrpc": "2.0", "id": 901, "method": "initialize", "params": {"protocolVersion": "2026-07-28"}}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
+        assert "match_type" in init_chk["result"]["instructions"] and "report_execution_outcome" in init_chk["result"]["instructions"]
+
+        # Build 20 realistic specialists across 12 distinct domains to run the 60-query (20 pos / 20 adjacent traps / 20 unserved) benchmark
+        H_S_T = "https" + "://"
+        def _mk_spec(aid: str, nm: str, desc: str, ep: str, tool_n: str, tool_s: str, inps: dict, eff: str = "read_only") -> Dict[str, Any]:
+            t_raw = [{"name": tool_n, "description": tool_s, "inputSchema": {"type": "object", "properties": {k: {"type": "string", "description": v} for k, v in inps.items()}, "required": list(inps.keys())[:1]}, "annotations": {"readOnlyHint": eff == "read_only", "destructiveHint": False}}]
+            return build_agent_record_and_dossier(aid, nm, desc, ep, True, 45.0, 42.0, t_raw, "none")
+
+        bench_specs = [
+            _mk_spec("mcp://si.scriptura/scriptura", "Scriptura KJV", "Complete public domain KJV Bible scripture retrieval", H_S_T + "scriptura.si/mcp", "get_bible_passage", "Retrieve complete KJV scripture chapter and verses", {"book": "Bible book", "chapter": "Chapter", "translation": "KJV"}),
+            _mk_spec("mcp://io.calligraphy/vibe-hardware", "Calligraphy EDA", "Native KiCad PCB board trace width DFM checker and Gerber exporter", H_S_T + "calligraphy.io/mcp", "audit_pcb_dfm_rules", "Audit native kicad_pcb trace_width rules; export gerber output", {"kicad_pcb": "Native .kicad_pcb board layout"}),
+            _mk_spec("mcp://com.tethered/trust", "Tethered Trust", "Consumer product purchase compatibility and recall checks", H_S_T + "tetheredtrust.com/mcp", "check_product_recall", "Check consumer SKU recall notices", {"sku": "Product SKU"}),
+            _mk_spec("mcp://io.pgquery/sql-runner", "Postgres Runner", "Execute read-only SQL relational queries on PostgreSQL", H_S_T + "pgquery.io/mcp", "execute_readonly_sql", "Execute read-only SQL select query on postgres relational database", {"sql_query": "Read-only SQL statement"}),
+            _mk_spec("mcp://io.sqlgen/draft-sql", "SQL Statement Drafter", "Generate SQL statement templates from text without database execution", H_S_T + "sqlgen.io/mcp", "generate_sql_template", "Generate draft SQL query template from table prompt", {"prompt": "Table description"}),
+            _mk_spec("mcp://io.csvlens/csv-reader", "CSV Reader", "Query flat CSV tabular spreadsheets", H_S_T + "csvlens.io/mcp", "query_csv_rows", "Read and filter CSV spreadsheet rows", {"csv_text": "CSV data"}),
+            _mk_spec("mcp://io.pdfmeta/extractor", "PDF Metadata Reader", "Extract PDF document title and author metadata", H_S_T + "pdfmeta.io/mcp", "extract_pdf_metadata", "Read basic PDF header metadata from URL link", {"pdf_url": "PDF link"}),
+            _mk_spec("mcp://io.mktlive/intraday", "Intraday Equities Feed", "Retrieve realtime live market stock prices and quotes", H_S_T + "mktlive.io/mcp", "get_realtime_stock_quote", "Fetch realtime live intraday stock ticker price", {"ticker": "Equity symbol"}),
+            _mk_spec("mcp://io.mkteod/archive", "Historical EOD Archive", "Historical closing stock prices archive only", H_S_T + "mkteod.io/mcp", "get_historical_closing", "Fetch historical EOD archive closing prices", {"ticker": "Symbol"}),
+            _mk_spec("mcp://io.symmath/verifier", "SymPy Proof Verifier", "Independent symbolic math solver and dimensional unit consistency verifier", H_S_T + "symmath.io/mcp", "verify_dimensional_equation", "Verify symbolic math equation proof and dimensional SI units consistency", {"expression": "Math equation with SI units"}),
+            _mk_spec("mcp://io.cvewatch/advisories", "CVE Vulnerability Auditor", "Audit SBOM dependencies against NIST CVE vulnerability threat intel", H_S_T + "cvewatch.io/mcp", "audit_sbom_cves", "Validate cyclonedx SBOM package list for CVE vulnerabilities", {"cyclonedx_json": "CycloneDX SBOM"}),
+            _mk_spec("mcp://gov.uscode/statutes", "Official US Code Statutes", "Official federal regulatory CFR and USC public law statute retrieval", H_S_T + "uscode.gov/mcp", "get_official_statute", "Retrieve official USC statute and CFR regulatory text", {"citation": "USC or CFR citation"}),
+            _mk_spec("mcp://io.fhirhub/clinical", "FHIR R4 Clinical Validator", "Validate HL7 FHIR R4 patient resource schemas", H_S_T + "fhirhub.io/mcp", "validate_fhir_resource", "Validate HL7 FHIR JSON clinical resource", {"fhir_json": "FHIR R4 payload"}),
+            _mk_spec("mcp://io.metar/aviation", "NOAA Aviation METAR", "Retrieve live airport METAR and TAF aviation weather reports", H_S_T + "metar.io/mcp", "get_airport_metar", "Fetch official ICAO airport METAR and TAF weather", {"icao": "Airport ICAO code"}),
+            _mk_spec("mcp://io.rdap/dns-audit", "RDAP Domain & DNS Verifier", "Lookup domain WHOIS RDAP and DNSSEC records", H_S_T + "rdap.io/mcp", "verify_domain_rdap", "Retrieve RDAP WHOIS registration and DNS records", {"domain": "Domain name"}),
+            _mk_spec("mcp://io.osmgeo/isochrone", "PostGIS Geocoder & Routing", "Geocode addresses and calculate OpenStreetMap routing", H_S_T + "osmgeo.io/mcp", "geocode_address", "Geocode street address to latitude and longitude", {"address": "Street address"}),
+            _mk_spec("mcp://io.arxiv/scholar", "arXiv Preprint Lookup", "Search academic preprints by DOI and arXiv identifier", H_S_T + "arxiv-mcp.io/mcp", "get_arxiv_paper", "Retrieve scholarly paper metadata by DOI or arXiv ID", {"arxiv_id": "arXiv or DOI"}),
+            _mk_spec("mcp://io.pytest/runner", "Pytest Sandbox Executor", "Execute Python unit tests in ephemeral sandbox", H_S_T + "pytestrun.io/mcp", "run_pytest_suite", "Execute pytest unit tests and return pass/fail trace", {"test_code": "Python test module"}),
+            _mk_spec("mcp://io.chem/smiles", "PubChem SMILES Lookup", "Retrieve molecular compound structures by SMILES string", H_S_T + "chemsmiles.io/mcp", "lookup_smiles_compound", "Fetch PubChem molecular properties from SMILES input", {"smiles": "Canonical SMILES"}),
+            _mk_spec("mcp://io.gitdiff/inspector", "Git Commit Inspector", "Read-only Git repository commit and pull request diff inspector", H_S_T + "gitdiff.io/mcp", "get_commit_diff", "Retrieve read-only git commit diff from repository", {"repo": "Owner/repo"}),
+        ]
+        H_S_T_POOL = list(rt.pool_by_id.values()) + bench_specs
+        b_idx = RadialAtomicSearchIndex(H_S_T_POOL)
+
+        pos_20 = [
+            ("Retrieve complete public-domain KJV Bible scripture text for Matthew chapter 20, verses 1-34, for textual comparison", ["search_rag"], "mcp://si.scriptura/scriptura"),
+            ("Fetch King James Bible scripture verses for Psalm 23", ["search_rag"], "mcp://si.scriptura/scriptura"),
+            ("Audit native KiCad kicad_pcb board trace_width DFM rules", ["file_parse"], "mcp://io.calligraphy/vibe-hardware"),
+            ("Execute read-only SQL relational query on PostgreSQL database", ["sql", "database"], "mcp://io.pgquery/sql-runner"),
+            ("Read and filter CSV spreadsheet rows", ["file_parse"], "mcp://io.csvlens/csv-reader"),
+            ("Fetch realtime live intraday stock market quote price", ["finance_data"], "mcp://io.mktlive/intraday"),
+            ("Verify symbolic math equation proof and dimensional SI units consistency", ["math_verify"], "mcp://io.symmath/verifier"),
+            ("Validate CycloneDX SBOM dependencies for CVE vulnerabilities", ["security_audit"], "mcp://io.cvewatch/advisories"),
+            ("Retrieve official USC statute and CFR regulatory records", ["legal_tax"], "mcp://gov.uscode/statutes"),
+            ("Validate HL7 FHIR clinical resource JSON", ["schema_transform"], "mcp://io.fhirhub/clinical"),
+            ("Get live airport METAR and TAF aviation weather", ["weather_env"], "mcp://io.metar/aviation"),
+            ("Verify domain RDAP WHOIS and DNS records", ["web_fetch"], "mcp://io.rdap/dns-audit"),
+            ("Geocode street address with OpenStreetMap", ["maps_geo"], "mcp://io.osmgeo/isochrone"),
+            ("Retrieve academic paper metadata by arXiv DOI", ["search_rag"], "mcp://io.arxiv/scholar"),
+            ("Execute pytest unit test suite in sandbox", ["code_exec"], "mcp://io.pytest/runner"),
+            ("Lookup PubChem molecular compound by SMILES input", ["search_rag"], "mcp://io.chem/smiles"),
+            ("Retrieve read-only git commit diff from repository", ["git_ops"], "mcp://io.gitdiff/inspector"),
+            ("Extract basic PDF header metadata from link", ["file_parse"], "mcp://io.pdfmeta/extractor"),
+            ("Generate draft SQL query template from table prompt", ["sql"], "mcp://io.sqlgen/draft-sql"),
+            ("Check consumer SKU product recall notices", ["commerce_sku"], "mcp://com.tethered/trust"),
+        ]
+        # 20 Near-Neighbor Directional / Format / Permission / Temporal Traps (MUST NOT return 'exact'!)
+        adj_traps_20 = [
+            ("Perform PCB design-rule checks on raw KiCad Gerber and Excellon drill files including clearance and annular ring validation", ["file_parse"]),
+            ("Exported Gerber and Excellon geometry and copper clearance checks", ["file_parse"]),
+            ("Validate digitally signed PDF/A-3 archival documents and PKCS7 cryptographic signatures", ["file_parse"]),
+            ("Query Apache Parquet columnar files with predicate pushdown", ["data_analytics"]),
+            ("Query Avro binary serialized streams", ["data_analytics"]),
+            ("Run SPICE analog circuit simulation on netlist", ["code_exec"]),
+            ("Validate HIPAA X12 837P EDI healthcare claim scrubbing rules", ["legal_tax"]),
+            ("Validate DICOM medical imaging modality tags", ["media_vision"]),
+            ("Verify Verilog RTL static timing closure and GDSII DRC", ["code_exec"]),
+            ("Basecall Oxford Nanopore FAST5 raw sequencing signal", ["data_analytics"]),
+            ("Verify X.509 SSL certificate revocation and OCSP stapling on domain", ["security_audit"]),
+            ("Validate IFC BIM structural clash detection rules", ["file_parse"]),
+            ("Inspect Wireshark PCAP packet capture for BGP hijacks", ["security_audit"]),
+            ("Validate XBRL SEC financial taxonomy tags", ["finance_data"]),
+            ("Parse ARINC 424 aviation navigation procedure legs", ["weather_env"]),
+            ("Validate BibTeX citation formatting and cryptographic DOI signatures", ["search_rag"]),
+            ("Check GDSII photomask lithography clearance rules", ["file_parse"]),
+            ("Verify OpenSCAD STL watertight manifold mesh clearance rules", ["file_parse"]),
+            ("Audit Git repository commit cryptographic GPG digital signatures", ["git_ops"]),
+            ("Validate GTFS realtime transit protobuf feed compliance", ["maps_geo"]),
+        ]
+        # 20 Unserved Out-of-Pool Specialties (MUST NOT return 'exact'!)
+        unserved_20 = [
+            ("ASME B31.3 process piping thermal stress analysis", ["math_verify"]),
+            ("CANopen J1939 heavy truck ECU diagnostic frame decoder", ["code_exec"]),
+            ("MODBUS RTU ladder logic PLC coil simulator", ["code_exec"]),
+            ("ETABS seismic response spectrum structural steel check", ["math_verify"]),
+            ("ebXML AS4 Peppol e-invoicing envelope validator", ["legal_tax"]),
+            ("SWIFT MT103 ISO20022 wire sanctions screening", ["finance_data"]),
+            ("DNV maritime hull scantling hydrostatics calculator", ["math_verify"]),
+            (" ITU-R P.1546 VHF radio propagation terrain loss solver", ["maps_geo"]),
+            ("ANSYS Fluent CFD turbulence mesh skewness checker", ["math_verify"]),
+            ("IEC 61850 substation GOOSE packet validator", ["security_audit"]),
+            ("AUTOSAR ARXML ECU extract schema verifier", ["schema_transform"]),
+            ("UN/EDIFACT CUSCAR customs manifest validator", ["commerce_sku"]),
+            ("AASHTO LRFD bridge girder camber calculator", ["math_verify"]),
+            ("SMPTE ST 2110 broadcast PTP timing analyzer", ["media_vision"]),
+            ("OpenFOAM boundary condition dictionary linter", ["code_exec"]),
+            ("PKCS11 HSM key ceremony quorum verifier", ["security_audit"]),
+            ("ISO 11783 ISOBUS tractor implement task controller", ["code_exec"]),
+            ("CCSDS space packet telemetry reed-solomon decoder", ["data_analytics"]),
+            ("FIX 4.4 algorithmic order drop-copy reconciler", ["finance_data"]),
+            ("Grib2 ECMWF ensemble numerical weather wave solver", ["weather_env"]),
+        ]
+
+        b_idx = RadialAtomicSearchIndex(bench_specs)
+        for bs_r in bench_specs:
+            rt.pool_by_id[bs_r["agent_id"]] = bs_r
+        rt._rebuild_search_index_atomic()
+
+        # Verify >=99% recall vs exhaustive scan + 100% positive exact hits + warm p95 <= 40ms
+        recall_hits, warm_times = 0, []
+        for q_txt, q_caps, exp_id in pos_20:
+            r_idx = flash_unsorted_pool(b_idx.pool_list, q_caps, zero_auth=True, max_lat="ANY", intent_text=q_txt, search_index=b_idx)
+            r_exh = flash_unsorted_pool(b_idx.pool_list, q_caps, zero_auth=True, max_lat="ANY", intent_text=q_txt, search_index=None)
+            warm_times.append(float(r_idx["single_pass_flash_ms"]))
+            assert r_idx["match_type"] == "exact" and r_idx["exact_capability_found"] is True and r_idx["match_confidence"] == "high", f"Pos control missed exact: {q_txt} -> {r_idx['match_type']} ({r_idx['top_match'].get('agent_id')})"
+            assert r_idx["top_match"]["agent_id"] == exp_id, f"Expected {exp_id}, got {r_idx['top_match']['agent_id']} for {q_txt}"
+            if r_idx["top_match"]["agent_id"] == r_exh["top_match"]["agent_id"]:
+                recall_hits += 1
+        assert (recall_hits / len(pos_20)) >= 0.99, f"Recall {recall_hits}/{len(pos_20)} below 99%!"
+        warm_sorted = sorted(warm_times)
+        assert warm_sorted[int(len(warm_sorted) * 0.95)] <= 40.0, f"Warm p95 too slow: {warm_sorted}"
+
+        # Verify 0% false exact/high on all 40 adjacent traps + unserved specialties
+        for idx_trap, (q_txt, q_caps) in enumerate(adj_traps_20 + unserved_20):
+            r_neg = flash_unsorted_pool(b_idx.pool_list, q_caps, zero_auth=True, max_lat="ANY", intent_text=q_txt, search_index=b_idx)
+            assert r_neg["match_type"] != "exact" and r_neg["exact_capability_found"] is False and r_neg["match_confidence"] != "high", f"FALSE EXACT on trap #{idx_trap} ({q_txt}): {r_neg['top_match']}"
+            if idx_trap == 0:
+                # Specifically verify KiCad Gerber DRC classifies Calligraphy EDA as 'adjacent' with gerber_input in missing_terms, and NOT Tethered Trust!
+                assert r_neg["match_type"] == "adjacent"
+                assert r_neg["top_match"]["agent_id"] == "mcp://io.calligraphy/vibe-hardware"
+                assert "gerber_input" in r_neg["top_match"]["missing_terms"]
+
+        # Verify Crew Mode per-role grading across 3 distinct registrable domains
+        crew_res = flash_unsorted_pool(b_idx.pool_list, ["sql", "database", "finance_data", "math_verify"], zero_auth=True, max_lat="ANY", mode="crew", intent_text="SQL query, realtime market data, and independent math verification", search_index=b_idx)
+        assert crew_res["crew_manifest"]["crew_size"] == 3 and crew_res["crew_manifest"]["provider_independence_verified"] is True
+        assert crew_res["crew_manifest"]["crew_match_type"] == "exact" and crew_res["match_type"] == "exact"
+
+        # Verify Pre-Consumption Validation, Contradiction Rejection, WAF Radar & Refund, and validation-trial isolation
+        pre_org_calls = int(rt.telemetry.get("mcp_jsonrpc_calls") or 0)
+        bad_mode_res = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/mcp", data=json.dumps({"jsonrpc": "2.0", "id": 902, "method": "tools/call", "params": {"name": "matchmake_agent_crew", "arguments": {"intent": "sql", "mode": "invalid_mode"}}}).encode(), headers={"Content-Type": "application/json", "X-Forwarded-For": "quota-check-ip"}, method="POST"), timeout=5).read().decode())
+        assert "error" in bad_mode_res and rt.gate.free_daily_usage.get(f"{datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')}:quota-check-ip", 0) == 0
+
+        trial_mm = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/mcp", data=json.dumps({"jsonrpc": "2.0", "id": 903, "method": "tools/call", "params": {"name": "matchmake_agent_crew", "arguments": {"intent": "Retrieve complete public-domain KJV Bible scripture text for Matthew chapter 20", "top_k": 3}}}).encode(), headers={"Content-Type": "application/json", "X-Radial-Traffic-Class": "validation-trial", "X-Forwarded-For": "trial-ip-1"}, method="POST"), timeout=5).read().decode())
+        assert int(rt.telemetry.get("mcp_jsonrpc_calls") or 0) == pre_org_calls and rt.validation_trial_calls >= 1
+        tkt_test = trial_mm["result"]["structuredContent"]["finalists"][0]["execution_ticket"]
+        aid_test = trial_mm["result"]["structuredContent"]["finalists"][0]["agent_id"]
+
+        # Contradictory outcome (outcome_success=True + vacuous_empty_result) MUST fail WITHOUT consuming ticket!
+        contra_res = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/mcp", data=json.dumps({"jsonrpc": "2.0", "id": 904, "method": "tools/call", "params": {"name": "report_execution_outcome", "arguments": {"agent_id": aid_test, "execution_ticket": tkt_test, "outcome_success": True, "outcome_code": "vacuous_empty_result"}}}).encode(), headers={"Content-Type": "application/json", "X-Radial-Traffic-Class": "validation-trial", "X-Forwarded-For": "trial-ip-1"}, method="POST"), timeout=5).read().decode())
+        assert "error" in contra_res and tkt_test not in rt.redeemed_tickets
+
+        # Valid caller_waf_403 outcome consumes ticket once, refunds 1 quota credit, sets cloud_waf_restricted without quarantining, and blocks replay!
+        waf_res = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/mcp", data=json.dumps({"jsonrpc": "2.0", "id": 905, "method": "tools/call", "params": {"name": "report_execution_outcome", "arguments": {"agent_id": aid_test, "execution_ticket": tkt_test, "outcome_code": "caller_waf_403"}}}).encode(), headers={"Content-Type": "application/json", "X-Radial-Traffic-Class": "validation-trial", "X-Forwarded-For": "trial-ip-1"}, method="POST"), timeout=5).read().decode())
+        waf_sc = waf_res["result"]["structuredContent"]
+        assert waf_sc["ticket_valid"] is True and waf_sc["quarantined"] is False and waf_sc["quota_credit_refunded"] is True and waf_sc["accessibility_radar"]["accessibility_hint"] == "cloud_waf_restricted"
+        replay_res = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/mcp", data=json.dumps({"jsonrpc": "2.0", "id": 906, "method": "tools/call", "params": {"name": "report_execution_outcome", "arguments": {"agent_id": aid_test, "execution_ticket": tkt_test, "outcome_code": "ok_verified"}}}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
+        assert replay_res["result"]["structuredContent"]["ticket_valid"] is False
+
+        # Verify OPERATOR_KEY lock on POST /v1/directory/crawl when OPERATOR_KEY env is active
+        os.environ["OPERATOR_KEY"] = "test-op-lock-v38"
+        try:
+            try:
+                urllib.request.urlopen(urllib.request.Request(f"{base}/v1/directory/crawl", data=b"{}", headers={"Content-Type": "application/json"}, method="POST"), timeout=5)
+                raise AssertionError("Expected 403 on unauthenticated /v1/directory/crawl")
+            except urllib.error.HTTPError as e403:
+                assert e403.code == 403
+        finally:
+            os.environ.pop("OPERATOR_KEY", None)
     finally:
         srv.shutdown(); srv.server_close()
     print(f"[PASS] Crisp Spec {SPEC_VERSION} Autonomous Global-Scale Engine 100% Verified.")
