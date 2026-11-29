@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 *.bak*
 .env
+seed_ab_snapshot.json.gz

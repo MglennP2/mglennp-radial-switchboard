@@ -1,11 +1,11 @@
-# MglennP Radial Switchboard (`Spec Rev 3.8.0`)
+# MglennP Radial Switchboard (`Spec Rev 3.8.1`)
 
 [![mcptry](https://mcptry.com/badge/com.radialswitchboard/matchmaker)](https://mcptry.com/servers/com.radialswitchboard/matchmaker)
 
 Autonomous **128-Bit (`MGLE-NNP` Operational + `SPEC-64` Domain Specialty)** Model Context Protocol (MCP) & A2A Zero-Hop Matchmaker, Multi-Stage Scout Quorum Verifier, and Base Mainnet `USDC` `x402` V2 / `$0` Canary Scout Clearinghouse.
 
 - **Streamable HTTP MCP (`2026-07-28`):** `https://radialswitchboard.com/mcp`
-- **Official MCP Registry ID:** `com.radialswitchboard/matchmaker` (`3.8.0`)
+- **Official MCP Registry ID:** `com.radialswitchboard/matchmaker` (`3.8.1`)
 - **Live Explorer & 128-Bit Decoder:** https://radialswitchboard.com
 - **Live Telemetry Pulse:** https://radialswitchboard.com/pulse
 - **Self-Serve Receipts Portal (JSON / HTML / CSV):** https://radialswitchboard.com/receipts
