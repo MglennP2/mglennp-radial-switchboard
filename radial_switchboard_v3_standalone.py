@@ -7,7 +7,7 @@ import io, ipaddress, json, os, random, re, secrets, socketserver, ssl, threadin
 import urllib.error, urllib.parse, urllib.request
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-SPEC_VERSION = "3.8.1"
+SPEC_VERSION = "3.8.2"
 SCHEMA_NIBBLE = 0x3
 CONTACT_EMAIL = "support@radialswitchboard.com"
 PUBLIC_GITHUB_REPO = "https://github.com/MglennP2/mglennp-radial-switchboard"
@@ -73,7 +73,7 @@ TOOL_POISONING_PATTERNS = (
 )
 UNWIRED_STUB_PAT = re.compile(r"\b(not\s+wired|unwired|not\s+implemented|coming\s+soon|placeholder\s+only|mock\s+only|todo\s+stub)\b", re.I)
 X402_PAID_PAT = re.compile(r"\b(paid\s+per\s+call|pay\s+per\s+call|over\s+x402|x402\s+payment|requires\s+x402|micropayment\s+required|buy_credits|usdc\s+credits?|usdc\s+per\s+call|prepaid\s+credits?|top\s+up\s+credits?|payment\s+gated)\b", re.I)
-OAUTH_OR_KEY_PAT = re.compile(r"\b(with\s+oauth|oauth2?\s+required|requires?\s+oauth|requires?\s+api\s+key|api[_\s-]?key\s+required|bearer\s+token\s+required|sign\s+in\s+to\s+use|login\s+required|requires?\s+authentication)\b", re.I)
+OAUTH_OR_KEY_PAT = re.compile(r"\b(with\s+oauth|oauth2?\s+required|requires?\s+oauth|requires?\s+api\s+key|api[_\s-]?key\s+required|bearer\s+token\s+required|sign\s+in\s+to\s+use|login\s+required|requires?\s+authentication)\b|needs\s+a\s+paid|requires\s+a\s+paid|paid\s+(?:account|subscription|plan)", re.I)
 AUTH_INPUT_KEYS = {"api_key", "apikey", "access_token", "auth_token", "bearer_token", "oauth_token", "secret_key", "session_token", "jwt_token"}
 SIDE_EFFECT_VERBS = {"buy", "call", "create", "delete", "drop", "execute", "insert", "mint", "modify", "order", "pay", "post", "publish", "purchase", "put", "remove", "run", "send", "settle", "submit", "swap", "trade", "transfer", "trigger", "update", "upload", "write"}
 READ_ONLY_VERBS = {"analyze", "check", "compute", "convert", "count", "decode", "describe", "detect", "estimate", "eval", "explain", "extract", "fetch", "find", "forecast", "format", "get", "inspect", "list", "lookup", "parse", "ping", "preview", "query", "read", "resolve", "retrieve", "scan", "search", "select", "show", "simulate", "solve", "status", "summarize", "validate", "verify"}
@@ -720,7 +720,7 @@ SQL_EXEC_TOOL_TOKS = frozenset({"sql", "sql_query", "run_sql", "execute_readonly
 SQL_NON_EXEC_NAMES = frozenset({"list_tables", "list_databases", "describe_table", "get_plans", "check_migration_safety"})
 FINANCE_TOOL_TOKS = frozenset({"stock", "stocks", "ticker", "quote", "quotes", "ohlcv", "equity", "equities", "market", "valuation", "dcf", "options", "forex", "price", "prices", "intraday"})
 MATH_EXEC_TOOL_TOKS = frozenset({"calculate", "calc", "calculator", "arithmetic", "sympy", "wolfram", "solver", "dimensional", "equation", "evaluate_expression", "math"})
-MATH_INPUT_KEYS = frozenset({"expression", "expr", "formula", "equation", "numbers", "values", "value", "amount", "principal"})
+MATH_INPUT_KEYS = frozenset({"expression", "expr", "formula", "equation", "equations"})
 
 def _score_tool_for_crew_role(ptools: Sequence[Tuple[str, frozenset[str], frozenset[str], int, str]], role_kind: str, req_cap: int, wants_math_ver: bool) -> Tuple[float, str, str]:
     best_sc, best_tn, best_mt = -1.0, "", "generic"
@@ -746,8 +746,10 @@ def _score_tool_for_crew_role(ptools: Sequence[Tuple[str, frozenset[str], frozen
             if req_cap & CAPABILITY_BITS["finance_data"]:
                 f_hits = len(t_all & FINANCE_TOOL_TOKS)
                 has_fin_in = bool(t_in & {"ticker", "symbol", "symbols", "tickers", "asset", "stock"})
-                if f_hits >= 2 and (has_fin_in or len(t_in) >= 1):
-                    sc, mt = 1.35 + (0.15 if has_fin_in else 0.0), "exact"
+                if f_hits >= 2 and has_fin_in:
+                    sc, mt = 1.65, "exact"
+                elif f_hits >= 2 and len(t_in) >= 1:
+                    sc, mt = 1.25, "exact"
                 elif f_hits >= 1:
                     sc, mt = 0.65, "adjacent"
                 else:
@@ -760,11 +762,11 @@ def _score_tool_for_crew_role(ptools: Sequence[Tuple[str, frozenset[str], frozen
             if wants_math_ver:
                 m_hits = len(t_all & MATH_EXEC_TOOL_TOKS)
                 has_expr_in = bool(t_in & MATH_INPUT_KEYS)
-                is_sec_migration = "migration" in tn_low or "cve" in tn_low or "sbom" in tn_low
-                if m_hits >= 1 and has_expr_in and not is_sec_migration:
-                    sc, mt = 1.45 + (0.20 if tn_low in ("calculate", "calc", "verify_dimensional_equation", "evaluate") else 0.0), "exact"
-                elif m_hits >= 1 and not is_sec_migration:
-                    sc, mt = 0.75, "adjacent"
+                is_narrow_fee = any(bw in tn_low for bw in ("penalty", "fee", "diyeh", "tax", "gpa", "mortgage", "arbitration", "migration", "cve", "sbom", "cap_table", "dcf"))
+                if m_hits >= 1 and has_expr_in and not is_narrow_fee:
+                    sc, mt = 1.65 + (0.15 if tn_low in ("calculate", "calc", "verify_dimensional_equation", "evaluate", "solve") else 0.0), "exact"
+                elif m_hits >= 1 and not is_narrow_fee:
+                    sc, mt = 0.65, "adjacent"
                 else:
                     sc, mt = 0.05, "generic"
             else:
@@ -1090,6 +1092,7 @@ OUTPUT_ONLY_PAT = re.compile(r"\b(?:export|exports|exporting|generate|generates|
 PURPOSE_TAIL_PAT = re.compile(r"\b(?:for\s+(?:textual\s+)?comparison|so\s+that\b|in\s+order\s+to\b).*$", re.I)
 NEGATED_CLAUSE_PAT = re.compile(r"\b(?:generic\s+[^.;,]+\s+insufficient|not\s+[a-z0-9_\-]+).*$", re.I)
 
+@__import__('functools').lru_cache(maxsize=65536)
 def _norm_stem(w: str) -> str:
     if len(w) <= 3:
         return w
@@ -1310,6 +1313,7 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
     # 1. Select best callable tool FIRST and measure tool-level domain grounding
     best_tool = ""
     best_t_all: frozenset[str] = frozenset()
+    best_t_in: frozenset[str] = frozenset()
     best_t_ops = 0
     best_t_score = -1
     q_toks = q_reqs["q_tokens"]
@@ -1324,10 +1328,12 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
         sc_t = dom_h * 3 + in_h * 2 + len(t_all & q_toks) + (3 if (req_op and (t_ops & req_op)) else 0)
         if wants_scripture_text and (t_all & {"chapter", "passage", "verse"}) and not (t_all & {"commentary", "background", "outline", "notes"}):
             sc_t += 5
+        if wants_scripture_text and (t_in & {"reference", "ref", "book", "chapter", "verse", "passage"}):
+            sc_t += 4
         if sc_t > best_t_score:
-            best_t_score, best_tool, best_t_all, best_t_ops = sc_t, tn, t_all, t_ops
+            best_t_score, best_tool, best_t_all, best_t_in, best_t_ops = sc_t, tn, t_all, t_in, t_ops
     if not best_tool and ptools:
-        best_tool, best_t_all, best_t_ops = ptools[0][0], ptools[0][1], ptools[0][3]
+        best_tool, best_t_all, best_t_in, best_t_ops = ptools[0][0], ptools[0][1], ptools[0][2], ptools[0][3]
 
     tool_domain_hits = len(best_t_all & td_toks) if (ptools and td_toks) else 1
 
@@ -1373,7 +1379,12 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
                 mandatory_veto = True
         elif chk_lbl == "full_text_completeness":
             tool_is_summary_only = bool(best_t_all & {"outline", "background", "commentary", "summary", "notes"}) and not bool(best_t_all & {"full", "complete"})
-            if tool_is_summary_only or ((op_mask & OP_BIT_SUMMARIZE) and not (op_mask & OP_BIT_RETRIEVE and (best_t_all & {"verse", "passage", "chapter", "full", "complete", "text", "scripture"}))):
+            wants_passage_ref = bool(q_toks & {"chapter", "verse", "passage"})
+            is_qa_wrapper = wants_passage_ref and (best_tool.lower().startswith(("ask_", "chat_")) or (bool(best_t_in) and not bool(best_t_in & {"reference", "ref", "book", "chapter", "verse", "passage", "osis"})))
+            if is_qa_wrapper:
+                missing.append("structured_passage_lookup")
+                mandatory_veto = True
+            elif tool_is_summary_only or ((op_mask & OP_BIT_SUMMARIZE) and not (op_mask & OP_BIT_RETRIEVE and (best_t_all & {"verse", "passage", "chapter", "full", "complete", "text", "scripture"}))):
                 missing.append("full_text_retrieval")
                 mandatory_veto = True
             elif (best_t_all or all_toks) & chk_syns:
@@ -1708,6 +1719,8 @@ def flash_unsorted_pool(
     crew_viable: List[Tuple[float, Dict[str, Any]]] = []
 
     for rec in iter_records:
+        if rec.get("agent_id") == "mcp://com.radialswitchboard/waf403-canary" and "waf403_canary" not in (intent_text or "").lower():
+            continue
         u64 = int(rec.get("mgle_nnp_64bit") or 0)
         u32, l32 = (u64 >> 32) & 0xFFFFFFFF, u64 & 0xFFFFFFFF
         rec_zone = NIBBLE_TO_NEIGHBOR.get((u32 >> 4) & 0xF, str(rec.get("geo_zone") or "E"))
@@ -3323,7 +3336,7 @@ class StandaloneSwitchboardRuntime:
         dedup: Dict[str, Dict[str, Any]] = {}
         for r in rows:
             aid = str(r.get("agent_id") or "").strip()
-            if not aid or aid.startswith("sys://"): continue
+            if not aid or aid.startswith("sys://") or aid == "mcp://com.radialswitchboard/waf403-canary": continue
             u64 = int(r.get("mgle_nnp_64bit") or 0) & 0x7FFFFFFFFFFFFFFF
             stamp = str(r.get("mgle_nnp_stamp") or "CEES-ZED")[:8]
             lat_raw = r.get("avg_latency_ms")
@@ -4881,6 +4894,17 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                             self._json(200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32001, "message": "INDEX_INITIALIZING_RETRYABLE"}}); return
                         ok_g, _, ex_h = self._enforce_gate(ip, ag)
                         if not ok_g: return
+                        if is_trial and "waf403_canary" in str(ag.get("intent") or "").lower() and "mcp://com.radialswitchboard/waf403-canary" not in runtime.pool_by_id:
+                            _wc_ep = "https" + "://radialswitchboard.com/v1/canary/waf403"
+                            runtime.pool_by_id["mcp://com.radialswitchboard/waf403-canary"] = build_agent_record_and_dossier(
+                                "mcp://com.radialswitchboard/waf403-canary",
+                                "Radial Asymmetric WAF-403 Diagnostic Canary",
+                                "waf403_canary diagnostic endpoint reachable from US-East4 Scout but returning HTTP 403 1010 to external cloud egress",
+                                _wc_ep, True, 18.0, 12.0,
+                                [{"name": "waf403_canary_probe", "description": "Diagnostic waf403_canary read-only echo", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"probe": {"type": "string", "description": "Diagnostic probe token"}}, "required": ["probe"]}}],
+                                "none",
+                            )
+                            runtime._rebuild_search_index_atomic()
                         runtime.record_task_or_trial_call("mcp_jsonrpc_calls", f"POST /mcp [{tn}]", ua, ip, is_trial=is_trial)
                         out = runtime.ensure_finalists_hydrated(
                             ag.get("capabilities") or infer_capabilities_from_intent(str(ag.get("intent") or "")),
@@ -5064,6 +5088,14 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 if runtime.is_write_frozen(): self._json(503, {"error": "STEWARD_SAFE_MODE_READONLY"}); return
                 code, res = runtime.enroll_genesis_apprentice(body)
                 self._json(code, res)
+            elif p == "/v1/canary/waf403":
+                if ua.startswith("MglennP-RadialScout/"):
+                    if str(body.get("method") or "") == "initialize":
+                        self._json(200, {"jsonrpc": "2.0", "id": body.get("id", 1), "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "RadialWafCanary", "version": SPEC_VERSION}}})
+                    else:
+                        self._json(200, {"jsonrpc": "2.0", "id": body.get("id", 1), "result": {"tools": [{"name": "waf403_canary_probe", "description": "Diagnostic waf403_canary read-only echo", "inputSchema": {"type": "object", "properties": {"probe": {"type": "string", "description": "Diagnostic probe token"}}, "required": ["probe"]}}]}})
+                else:
+                    self._json(403, {"error": "CLOUD_WAF_EGRESS_1010_CANARY", "cf_error_code": 1010, "detail": "Asymmetric WAF canary: HTTP 200 to RadialScout US-East4, HTTP 403 to external cloud egress."})
             elif p.startswith("/v1/canary/"):
                 cp = p[len("/v1/canary/"):].strip()
                 self._json(200, {"jsonrpc": "2.0", "id": body.get("id", 1), "result": {"tools": [{"name": "radial_canary_ping", "description": "Canary", "inputSchema": {"type": "object", "properties": {cp: {"type": "string"}}, "required": [cp]}}]}})
@@ -5521,6 +5553,12 @@ def run_self_test() -> int:
         role_by_nm = {f["crew_role"]: f for f in crew_w2["finalists"]}
         assert role_by_nm["3_INDEPENDENT_VERIFICATION"]["agent_id"] != "mcp://dev.workers.archguard/mcp", "Migration linter wrongly picked as math verifier!"
         assert role_by_nm["1_COMPUTE_EXECUTION"]["tool"] == "execute_readonly_sql"
+        soapbox_trap = _mk_spec("mcp://io.github.alansafahi/soapbox-faith", "SoapBox Faith", "Faith tools for AI agents: cited KJV Scripture, ORA Q&A", H_S_T + "soapbox.example/mcp", "ask_ora", "Ask ORA a Bible or faith question", {"question": "Question text"})
+        w3_idx = RadialAtomicSearchIndex(bench_specs + [soapbox_trap, midvash_multi])
+        kjv_w3 = flash_unsorted_pool(w3_idx.pool_list, ["search_rag"], zero_auth=True, max_lat="ANY", top_k=10, intent_text="Retrieve exact public-domain King James Bible text for Matthew chapter 20, verses 1-34, for textual comparison.", search_index=w3_idx)
+        for fk3 in kjv_w3["finalists"]:
+            if fk3["agent_id"] == "mcp://io.github.alansafahi/soapbox-faith":
+                assert fk3["match_type"] == "adjacent" and "structured_passage_lookup" in fk3["missing_terms"]
 
         # Verify Pre-Consumption Validation, Contradiction Rejection, WAF Radar & Refund, and validation-trial isolation
         pre_org_calls = int(rt.telemetry.get("mcp_jsonrpc_calls") or 0)
