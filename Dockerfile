@@ -11,7 +11,7 @@ RUN addgroup --system appgroup && adduser --system --group appuser
 
 COPY . /app/
 
-RUN chown -R appuser:appgroup /app
+RUN python3 radial_switchboard_v3_standalone.py --precompile-seed && test -s seed_ab_fastboot_v39.bin && chown -R appuser:appgroup /app
 USER appuser
 
 EXPOSE 8080

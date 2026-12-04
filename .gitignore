@@ -3,3 +3,4 @@ __pycache__/
 *.bak*
 .env
 seed_ab_snapshot.json.gz
+seed_ab_fastboot_*.bin

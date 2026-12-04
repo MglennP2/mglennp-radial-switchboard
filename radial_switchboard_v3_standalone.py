@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""MglennP Radial Switchboard -- Spec Rev 3.7.0 (128-Bit MGLE-NNP + SPEC-64 + Multi-Stage Scout Quorum + x402 V2) | support@radialswitchboard.com"""
+"""MglennP Radial Switchboard -- Spec Rev 3.9.0 (256-Bit MGLE-NNP + SPEC-64 + JIG-64 + BLOOM-64 + Sub-500ms FastBoot + Multi-Stage Scout Quorum + x402 V2) | support@radialswitchboard.com"""
 from __future__ import annotations
 
 import argparse, base64, concurrent.futures, csv, datetime, hashlib, hmac, http.server
-import io, ipaddress, json, os, random, re, secrets, socketserver, ssl, threading, time
+import io, ipaddress, json, os, pickle, random, re, secrets, socketserver, ssl, struct, sys, threading, time, zlib
 import urllib.error, urllib.parse, urllib.request
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-SPEC_VERSION = "3.8.2"
+SPEC_VERSION = "3.9.0"
 SCHEMA_NIBBLE = 0x3
 CONTACT_EMAIL = "support@radialswitchboard.com"
 PUBLIC_GITHUB_REPO = "https://github.com/MglennP2/mglennp-radial-switchboard"
@@ -90,14 +90,209 @@ def _kw_matches_text(kw: str, low_text: str, word_set: set) -> bool:
         return k in word_set
     return any(w == k or (len(w) >= len(k) and w.startswith(k)) for w in word_set)
 
-def classify_tool_entry(tn: str, td: str, pr: Dict[str, Any], rq: List[Any], ann: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+JIG_BIT_ZERO_REQ_ARGS = 1 << 0
+JIG_BIT_SCALAR_INPUTS = 1 << 1
+JIG_BIT_ENUM_OR_FMT = 1 << 2
+JIG_BIT_CLOSED_SCHEMA = 1 << 3
+JIG_BIT_OUTPUT_SCHEMA = 1 << 4
+JIG_BIT_READ_ONLY = 1 << 5
+JIG_BIT_IDEMPOTENT = 1 << 6
+JIG_BIT_NO_SECRET_ARGS = 1 << 7
+JIG_BIT_TEXT_QUERY_IN = 1 << 8
+JIG_BIT_STRUCTURED_IN = 1 << 9
+JIG_BIT_DOC_FORMAT_IN = 1 << 10
+JIG_BIT_GEO_TIME_IN = 1 << 11
+JIG_BIT_CODE_SQL_IN = 1 << 12
+JIG_BIT_CALLABLE_NOW = 1 << 13
+JIG_BIT_DEFS_STRIPPED = 1 << 14
+JIG_BIT_COMPACT_SCHEMA = 1 << 15
+
+TAINT_BIT_UNTRUSTED_INGEST = 1 << 32
+TAINT_BIT_STATE_OR_DB_READ = 1 << 33
+TAINT_BIT_EXTERNAL_EGRESS = 1 << 34
+TAINT_BIT_MUTATING_SINK = 1 << 35
+TAINT_BIT_CODE_EXEC = 1 << 36
+TAINT_BIT_VALUE_X402 = 1 << 37
+TAINT_TRIFECTA_MASK = TAINT_BIT_UNTRUSTED_INGEST | TAINT_BIT_STATE_OR_DB_READ | TAINT_BIT_EXTERNAL_EGRESS
+
+SCALAR_SCHEMA_TYPES = frozenset({"string", "str", "integer", "int", "number", "float", "boolean", "bool", "null"})
+SEED_FASTBOOT_FILENAME = "seed_ab_fastboot_v39.bin"
+
+
+def _bloom_norm_tok(w: str) -> str:
+    s = str(w or "").strip().lower()
+    if len(s) > 5 and s.endswith("ies"):
+        return s[:-3] + "y"
+    if len(s) > 5 and s.endswith("ing"):
+        return s[:-3]
+    if len(s) > 4 and s.endswith("es") and not s.endswith(("ses", "xes", "zes")):
+        return s[:-1]
+    if len(s) > 4 and s.endswith("s") and not s.endswith(("ss", "us", "is")):
+        return s[:-1]
+    return s
+
+
+def compute_bloom64(tokens: Sequence[str]) -> int:
+    b = 0
+    seen: set[str] = set()
+    for tk in tokens:
+        st = _bloom_norm_tok(tk)
+        if len(st) < 2 or st in STOPWORDS_INTENT or st in seen:
+            continue
+        seen.add(st)
+        raw_b = st.encode("utf-8")
+        h1 = zlib.crc32(raw_b, 0x9E3779B9) & 63
+        h2 = zlib.crc32(raw_b, 0x85EBCA6B) & 63
+        b |= (1 << h1) | (1 << h2)
+        if len(seen) >= 14:
+            break
+    return b & 0xFFFFFFFFFFFFFFFF
+
+
+def decode_taint_flags(jig64: int) -> List[str]:
+    flags: List[str] = []
+    if jig64 & TAINT_BIT_UNTRUSTED_INGEST:
+        flags.append("untrusted_ingest")
+    if jig64 & TAINT_BIT_STATE_OR_DB_READ:
+        flags.append("state_or_db_read")
+    if jig64 & TAINT_BIT_EXTERNAL_EGRESS:
+        flags.append("external_egress")
+    if jig64 & TAINT_BIT_MUTATING_SINK:
+        flags.append("mutating_sink")
+    if jig64 & TAINT_BIT_CODE_EXEC:
+        flags.append("code_exec")
+    if jig64 & TAINT_BIT_VALUE_X402:
+        flags.append("value_x402")
+    return flags
+
+
+def _deref_local_schema_node(node: Dict[str, Any], defs_map: Dict[str, Any]) -> Dict[str, Any]:
+    ref_s = str(node.get("$ref") or "")
+    if ref_s.startswith("#/$defs/"):
+        target = defs_map.get(ref_s[len("#/$defs/"):])
+        if isinstance(target, dict):
+            return {**target, **{k: v for k, v in node.items() if k != "$ref"}}
+    elif ref_s.startswith("#/definitions/"):
+        target = defs_map.get(ref_s[len("#/definitions/"):])
+        if isinstance(target, dict):
+            return {**target, **{k: v for k, v in node.items() if k != "$ref"}}
+    return node
+
+
+def build_surgical_schema(
+    raw_schema: Optional[Dict[str, Any]],
+    clean_inputs: Dict[str, str],
+    req_list: List[str],
+) -> Tuple[Dict[str, Any], int, int, bool, bool, bool]:
+    defs_map: Dict[str, Any] = {}
+    has_defs = False
+    is_closed = False
+    has_enum_or_fmt = False
+    raw_props: Dict[str, Any] = {}
+    if isinstance(raw_schema, dict) and raw_schema:
+        raw_chars = len(json.dumps(raw_schema, separators=(",", ":")))
+        for dk in ("$defs", "definitions"):
+            dv = raw_schema.get(dk)
+            if isinstance(dv, dict) and dv:
+                defs_map.update(dv)
+                has_defs = True
+        is_closed = (raw_schema.get("additionalProperties") is False)
+        rp = raw_schema.get("properties")
+        if isinstance(rp, dict):
+            raw_props = rp
+    else:
+        raw_chars = 0
+
+    surg_props: Dict[str, Any] = {}
+    for pk, tp_s in list(clean_inputs.items())[:12]:
+        orig_p = raw_props.get(pk)
+        if isinstance(orig_p, dict):
+            resolved = _deref_local_schema_node(orig_p, defs_map)
+            p_out: Dict[str, Any] = {}
+            tp_v = resolved.get("type")
+            if isinstance(tp_v, str) and tp_v:
+                p_out["type"] = tp_v[:24]
+            elif isinstance(tp_v, list) and tp_v:
+                p_out["type"] = [str(x)[:16] for x in tp_v[:3]]
+            elif "anyOf" in resolved and isinstance(resolved["anyOf"], list):
+                any_t = []
+                for sub_n in resolved["anyOf"][:3]:
+                    if isinstance(sub_n, dict):
+                        sub_r = _deref_local_schema_node(sub_n, defs_map)
+                        if sub_r.get("type"):
+                            any_t.append(str(sub_r["type"])[:16])
+                        if isinstance(sub_r.get("enum"), list) and "enum" not in p_out:
+                            p_out["enum"] = sub_r["enum"][:12]
+                            has_enum_or_fmt = True
+                if any_t:
+                    p_out["type"] = any_t[0] if len(any_t) == 1 else any_t
+            if isinstance(resolved.get("enum"), list) and resolved["enum"]:
+                p_out["enum"] = resolved["enum"][:12]
+                has_enum_or_fmt = True
+            elif "const" in resolved:
+                p_out["const"] = resolved["const"]
+                has_enum_or_fmt = True
+            for fk in ("format", "pattern"):
+                fv = resolved.get(fk)
+                if isinstance(fv, str) and fv:
+                    p_out[fk] = fv[:48]
+                    has_enum_or_fmt = True
+            for nk in ("minimum", "maximum", "minItems", "maxItems"):
+                nv = resolved.get(nk)
+                if isinstance(nv, (int, float)) and not isinstance(nv, bool):
+                    p_out[nk] = nv
+            if p_out.get("type") == "array" and isinstance(resolved.get("items"), dict):
+                it_r = _deref_local_schema_node(resolved["items"], defs_map)
+                it_out: Dict[str, Any] = {}
+                if isinstance(it_r.get("type"), str):
+                    it_out["type"] = it_r["type"][:20]
+                if isinstance(it_r.get("enum"), list) and it_r["enum"]:
+                    it_out["enum"] = it_r["enum"][:12]
+                    has_enum_or_fmt = True
+                if it_out:
+                    p_out["items"] = it_out
+            desc_p = str(resolved.get("description") or "").strip()
+            if desc_p and len(desc_p) <= 56 and desc_p.lower() != pk.lower().replace("_", " "):
+                p_out["description"] = desc_p
+            if not p_out and tp_s and tp_s != "any":
+                p_out["type"] = tp_s.split("|") if "|" in tp_s else tp_s
+            surg_props[pk] = p_out
+        else:
+            if "|" in tp_s:
+                surg_props[pk] = {"type": [x for x in tp_s.split("|") if x][:3]}
+            elif tp_s and tp_s != "any":
+                surg_props[pk] = {"type": tp_s}
+            else:
+                surg_props[pk] = {}
+
+    surgical: Dict[str, Any] = {"type": "object", "properties": surg_props}
+    if req_list:
+        surgical["required"] = req_list
+    if is_closed:
+        surgical["additionalProperties"] = False
+    surg_chars = len(json.dumps(surgical, separators=(",", ":")))
+    if raw_chars <= 0:
+        raw_chars = surg_chars
+    defs_stripped = bool(has_defs or (raw_chars > surg_chars + 24))
+    return surgical, raw_chars, surg_chars, has_enum_or_fmt, is_closed, defs_stripped
+
+
+def classify_tool_entry(
+    tn: str,
+    td: str,
+    pr: Dict[str, Any],
+    rq: List[Any],
+    ann: Optional[Dict[str, Any]] = None,
+    raw_schema: Optional[Dict[str, Any]] = None,
+    out_schema: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     raw_combo = f"{tn} {td}"
     callable_now = not bool(UNWIRED_STUB_PAT.search(raw_combo))
     ann_d = ann if isinstance(ann, dict) else {}
+    toks = [x for x in re.split(r"[^a-z0-9]+", tn.lower()) if x]
     if isinstance(ann_d.get("readOnlyHint"), bool):
         eff_cls = "read_only" if ann_d["readOnlyHint"] else "side_effecting"
     else:
-        toks = [x for x in re.split(r"[^a-z0-9]+", tn.lower()) if x]
         first_v = toks[0] if toks else ""
         if first_v in ("run", "execute", "eval") and any(x in toks for x in ("sql", "query", "select", "read", "check", "verify", "math")):
             eff_cls = "read_only"
@@ -107,10 +302,16 @@ def classify_tool_entry(tn: str, td: str, pr: Dict[str, Any], rq: List[Any], ann
             eff_cls = "read_only"
         else:
             eff_cls = "side_effecting" if X402_PAID_PAT.search(raw_combo) else "read_only"
-    clean_inputs = {}
+    clean_inputs: Dict[str, str] = {}
+    defs_lookup = {}
+    if isinstance(raw_schema, dict):
+        for dk in ("$defs", "definitions"):
+            if isinstance(raw_schema.get(dk), dict):
+                defs_lookup.update(raw_schema[dk])
     for k, v in list((pr or {}).items())[:12]:
         if isinstance(v, dict):
-            tp_v = v.get("type", "any")
+            v_res = _deref_local_schema_node(v, defs_lookup) if defs_lookup else v
+            tp_v = v_res.get("type", "any")
             if isinstance(tp_v, list):
                 tp_s = "|".join(str(x) for x in tp_v[:3])
             else:
@@ -118,17 +319,98 @@ def classify_tool_entry(tn: str, td: str, pr: Dict[str, Any], rq: List[Any], ann
             clean_inputs[str(k)[:36]] = tp_s[:28]
         else:
             clean_inputs[str(k)[:36]] = str(v)[:28]
-    for rk in (rq or [])[:12]:
-        rk_s = str(rk)[:36]
-        if rk_s and rk_s not in clean_inputs:
+    req_list = [str(r)[:36] for r in (rq or [])[:12] if str(r)[:36]]
+    for rk_s in req_list:
+        if rk_s not in clean_inputs:
             clean_inputs[rk_s] = "any"
+
+    surgical_sc, raw_ch, surg_ch, has_enum_fmt, is_closed, defs_strip = build_surgical_schema(raw_schema, clean_inputs, req_list)
+    pkey_low = {k.lower() for k in clean_inputs.keys()}
+    val_types = {pt.strip().lower() for v in clean_inputs.values() for pt in v.split("|") if pt.strip()}
+    scalar_only = bool(not val_types or (val_types <= SCALAR_SCHEMA_TYPES))
+    no_secrets = not any(pk in AUTH_INPUT_KEYS for pk in pkey_low)
+    combo_w = set(_tokenize_words(raw_combo.lower())) | pkey_low | set(toks)
+    for cw in list(combo_w):
+        if "_" in cw:
+            combo_w.update(p for p in cw.split("_") if len(p) >= 2)
+
+    jig64 = 0
+    if len(req_list) == 0:
+        jig64 |= JIG_BIT_ZERO_REQ_ARGS
+    if scalar_only:
+        jig64 |= JIG_BIT_SCALAR_INPUTS
+    if has_enum_fmt:
+        jig64 |= JIG_BIT_ENUM_OR_FMT
+    if is_closed:
+        jig64 |= JIG_BIT_CLOSED_SCHEMA
+    if isinstance(out_schema, dict) and bool(out_schema):
+        jig64 |= JIG_BIT_OUTPUT_SCHEMA
+    if eff_cls == "read_only" and ann_d.get("destructiveHint") is not True:
+        jig64 |= JIG_BIT_READ_ONLY
+    if ann_d.get("idempotentHint") is True or eff_cls == "read_only":
+        jig64 |= JIG_BIT_IDEMPOTENT
+    if no_secrets:
+        jig64 |= JIG_BIT_NO_SECRET_ARGS
+    if pkey_low & {"query", "q", "text", "prompt", "search", "keyword", "keywords", "reference", "verse", "passage"}:
+        jig64 |= JIG_BIT_TEXT_QUERY_IN
+    if (val_types & {"object", "array"}) or (pkey_low & {"json", "payload", "data", "rows", "items", "schema", "filter"}):
+        jig64 |= JIG_BIT_STRUCTURED_IN
+    if combo_w & {"pdf", "csv", "xlsx", "docx", "markdown", "gerber", "excellon", "kicad", "parquet", "file", "document"}:
+        jig64 |= JIG_BIT_DOC_FORMAT_IN
+    if pkey_low & {"lat", "latitude", "lon", "lng", "longitude", "location", "address", "city", "date", "timestamp", "timezone"}:
+        jig64 |= JIG_BIT_GEO_TIME_IN
+    if combo_w & {"sql", "sql_query", "code", "script", "formula", "expression", "ast", "sympy"}:
+        jig64 |= JIG_BIT_CODE_SQL_IN
+    if callable_now:
+        jig64 |= JIG_BIT_CALLABLE_NOW
+    if defs_strip:
+        jig64 |= JIG_BIT_DEFS_STRIPPED
+    surg_tok_est = max(1, (surg_ch + 3) // 4)
+    if surg_tok_est <= 120:
+        jig64 |= JIG_BIT_COMPACT_SCHEMA
+
+    # Passive Lethal-Trifecta Taint Classification (Bits 32..37)
+    if combo_w & {"fetch", "scrape", "crawl", "browser", "playwright", "webpage", "url", "uri", "html", "inbox", "rss"}:
+        jig64 |= TAINT_BIT_UNTRUSTED_INGEST
+    if combo_w & {"sql", "database", "postgres", "sqlite", "supabase", "redis", "table", "file", "filesystem", "path", "repo", "repository", "memory", "kv"}:
+        jig64 |= TAINT_BIT_STATE_OR_DB_READ
+    if (combo_w & {"send", "email", "smtp", "slack", "discord", "webhook", "upload", "publish", "sms", "post_message", "notify"}) or (eff_cls == "side_effecting" and ann_d.get("openWorldHint") is True):
+        jig64 |= TAINT_BIT_EXTERNAL_EGRESS
+    if eff_cls == "side_effecting" or ann_d.get("destructiveHint") is True:
+        jig64 |= TAINT_BIT_MUTATING_SINK
+    if combo_w & {"execute_code", "sandbox", "repl", "eval", "bash", "shell", "subprocess"}:
+        jig64 |= TAINT_BIT_CODE_EXEC
+    if (combo_w & {"x402", "usdc", "pay", "payment", "swap", "mint", "settle", "transfer", "checkout"}) and eff_cls == "side_effecting":
+        jig64 |= TAINT_BIT_VALUE_X402
+
+    req_nib = min(15, len(req_list))
+    prop_nib = min(15, len(clean_inputs))
+    tok_nib = min(15, max(1, surg_tok_est // 32))
+    saved_pct = int(round(max(0.0, (raw_ch - surg_ch) / max(1, raw_ch)) * 100.0))
+    save_nib = min(15, saved_pct // 7)
+    jig64 |= (req_nib << 48) | (prop_nib << 52) | (tok_nib << 56) | (save_nib << 60)
+    jig64 &= 0xFFFFFFFFFFFFFFFF
+
+    bloom_seed: List[str] = list(toks)
+    for pk_s in clean_inputs.keys():
+        bloom_seed.extend(x for x in re.split(r"[^a-z0-9]+", pk_s.lower()) if len(x) >= 2)
+    for sw in re.split(r"[^a-z0-9]+", td.lower()[:160]):
+        if len(sw) >= 3 and sw not in STOPWORDS_INTENT:
+            bloom_seed.append(sw)
+    bloom64 = compute_bloom64(bloom_seed)
+
     return {
         "tool": tn[:64],
         "summary": td[:180],
         "inputs": clean_inputs,
-        "required": [str(r)[:36] for r in (rq or [])[:12]],
+        "required": req_list,
         "callable_now": callable_now,
         "effect_class": eff_cls,
+        "jig64": jig64,
+        "jig64_hex": f"0x{jig64:016x}",
+        "bloom64": bloom64,
+        "bloom64_hex": f"0x{bloom64:016x}",
+        "surgical_schema": surgical_sc,
         "untrusted_third_party_text": True,
     }
 GRADE_TO_NIBBLE = {"A": 1, "B": 2, "C": 3, "D": 4, "E": 5, "F": 6}
@@ -288,7 +570,7 @@ def claim_and_solve_canary_scout() -> dict:
         h16, ep = "0000000000000000", str(t.get("endpoint") or "")
         if ep:
             try:
-                cr = urllib.request.Request(ep, data=json.dumps({{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {{}}}}).encode(), headers={{"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}}, method="POST")
+                cr = urllib.request.Request(ep, data=json.dumps({{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {{}}}}).encode(), headers={{"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "MglennP-RadialScout/{SPEC_VERSION} (+https://radialswitchboard.com/terms)"}}, method="POST")
                 tlist = [x for x in (((json.loads(urllib.request.urlopen(cr, timeout=6).read().decode()).get("result") or {{}}).get("tools")) or []) if isinstance(x, dict) and x.get("name")]
                 if tlist:
                     tlist.sort(key=lambda d: str(d.get("name") or ""))
@@ -1287,6 +1569,12 @@ def extract_query_requirements(intent_text: str, norm_caps: Sequence[str], zero_
 
     # Specific domain tokens that a candidate's SELECTED callable tool must touch to earn 'exact'
     tool_domain_toks = frozenset(t for t in q_toks if len(t) >= 3 and t not in STOPWORDS_INTENT and t not in TOOL_GENERIC_VERB_STOP and not t.isdigit())
+    q_jig_pref = (JIG_BIT_NO_SECRET_ARGS if zero_auth else 0) | (JIG_BIT_READ_ONLY if req_readonly else 0)
+    if req_formats:
+        q_jig_pref |= JIG_BIT_DOC_FORMAT_IN
+    if q_toks & {"sql", "sql_query", "code", "python", "formula", "expression", "sympy"}:
+        q_jig_pref |= JIG_BIT_CODE_SQL_IN
+    q_bloom64 = compute_bloom64(sorted(tool_domain_toks)[:10])
     return {
         "q_tokens": q_toks,
         "tool_domain_toks": tool_domain_toks,
@@ -1296,6 +1584,8 @@ def extract_query_requirements(intent_text: str, norm_caps: Sequence[str], zero_
         "req_readonly": req_readonly,
         "zero_auth": zero_auth,
         "anchor_groups": anchor_groups[:8],
+        "q_jig_pref": q_jig_pref,
+        "q_bloom64": q_bloom64,
     }
 
 def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert_mask: int, req_c24: int) -> Tuple[str, str, List[str], List[str], float]:
@@ -1448,29 +1738,93 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
     sem_bonus += min(0.30, anchor_hits * 0.08 + min(3, tool_domain_hits) * 0.04) - min(0.26, len(missing) * 0.05)
     return mtype, best_tool, matched[:6], missing[:6], sem_bonus
 
+class CompactPostingDict(dict):
+    """Stores sparse postings (<=64 hits) as compact uint32 byte buffers; lazily materializes C-int bitsets on read."""
+    def get(self, key: str, default: int = 0) -> int:
+        v = super().get(key)
+        if v is None:
+            return default
+        if isinstance(v, int):
+            return v
+        acc = 0
+        for ix in struct.unpack(f"<{len(v) >> 2}I", v):
+            acc |= (1 << ix)
+        super().__setitem__(key, acc)
+        return acc
+
+    def __getitem__(self, key: str) -> int:
+        v = super().__getitem__(key)
+        if isinstance(v, int):
+            return v
+        acc = 0
+        for ix in struct.unpack(f"<{len(v) >> 2}I", v):
+            acc |= (1 << ix)
+        super().__setitem__(key, acc)
+        return acc
+
+    def raw_copy(self) -> Dict[str, Any]:
+        return {k: super(CompactPostingDict, self).__getitem__(k) for k in self.keys()}
+
+
 class RadialAtomicSearchIndex:
-    """Immutable C-int bitset & multi-hit bitplane engine for sub-20ms warm p95 routing."""
-    def __init__(self, pool_records: Sequence[Dict[str, Any]]) -> None:
+    """Immutable 256-bit C-int bitset & 512-bit block-packed bitplane engine for sub-20ms warm p95 & sub-500ms cold boot."""
+    @staticmethod
+    def _pack_blocks(blocks: Dict[int, int]) -> Tuple[int, int]:
+        acc = 0
+        pop = 0
+        for b_i, b_v in blocks.items():
+            acc |= (b_v << (b_i << 9))
+            pop += b_v.bit_count()
+        return acc, pop
+
+    def __init__(
+        self,
+        pool_records: Sequence[Dict[str, Any]],
+        _fastboot_state: Optional[Dict[str, Any]] = None,
+        _fastboot_ms: float = 0.0,
+    ) -> None:
         t0 = time.perf_counter()
         self.pool_list: List[Dict[str, Any]] = list(pool_records)
         self.count = len(self.pool_list)
-        self.zero_auth_bitset = 0
-        self.live_ab_bitset = 0
-        self.zero_hop_bitset = 0
-        self.sql_exec_bitset = 0
-        self.fin_tool_bitset = 0
-        self.math_exec_bitset = 0
-        self.verifier_bitset = 0
-        self.lat_le_bitsets: Dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
-        self.zone_bitsets: Dict[str, int] = {"E": 0, "W": 0, "U": 0, "P": 0, "G": 0}
-        self.cap_bitsets: Dict[int, int] = {b: 0 for b in CAPABILITY_BITS.values()}
-        self.vert_bitsets: Dict[int, int] = {r[0]: 0 for r in SPEC64_VERTICAL_RULES}
-        self.token_postings: Dict[str, int] = {}
-        self.posting_popcnt: Dict[str, int] = {}
+        if isinstance(_fastboot_state, dict) and int(_fastboot_state.get("count", -1)) == self.count:
+            self.zero_auth_bitset = int(_fastboot_state["zero_auth_bitset"])
+            self.live_ab_bitset = int(_fastboot_state["live_ab_bitset"])
+            self.zero_hop_bitset = int(_fastboot_state["zero_hop_bitset"])
+            self.sql_exec_bitset = int(_fastboot_state["sql_exec_bitset"])
+            self.fin_tool_bitset = int(_fastboot_state["fin_tool_bitset"])
+            self.math_exec_bitset = int(_fastboot_state["math_exec_bitset"])
+            self.verifier_bitset = int(_fastboot_state["verifier_bitset"])
+            self.jig_ro_bitset = int(_fastboot_state.get("jig_ro_bitset", 0))
+            self.jig_zero_arg_bitset = int(_fastboot_state.get("jig_zero_arg_bitset", 0))
+            self.lat_le_bitsets = dict(_fastboot_state["lat_le_bitsets"])
+            self.zone_bitsets = dict(_fastboot_state["zone_bitsets"])
+            self.cap_bitsets = dict(_fastboot_state["cap_bitsets"])
+            self.vert_bitsets = dict(_fastboot_state["vert_bitsets"])
+            self.token_postings = CompactPostingDict(_fastboot_state["token_postings"])
+            self.posting_popcnt = dict(_fastboot_state["posting_popcnt"])
+            self.index_rev = str(_fastboot_state["index_rev"])
+            self.build_ms = round(float(_fastboot_ms) if _fastboot_ms > 0.0 else (time.perf_counter() - t0) * 1000.0, 2)
+            return
+
+        za_b: Dict[int, int] = {}
+        ab_b: Dict[int, int] = {}
+        zh_b: Dict[int, int] = {}
+        sq_b: Dict[int, int] = {}
+        fn_b: Dict[int, int] = {}
+        mt_b: Dict[int, int] = {}
+        vf_b: Dict[int, int] = {}
+        jro_b: Dict[int, int] = {}
+        jz0_b: Dict[int, int] = {}
+        lat_b: Dict[int, Dict[int, int]] = {1: {}, 2: {}, 3: {}, 4: {}, 5: {}}
+        zn_b: Dict[str, Dict[int, int]] = {"E": {}, "W": {}, "U": {}, "P": {}, "G": {}}
+        cap_b: Dict[int, Dict[int, int]] = {b: {} for b in CAPABILITY_BITS.values()}
+        vrt_b: Dict[int, Dict[int, int]] = {r[0]: {} for r in SPEC64_VERTICAL_RULES}
+        tok_hits: Dict[str, List[int]] = {}
         rev_hasher = hashlib.sha256()
 
         for idx, rec in enumerate(self.pool_list):
-            bit = 1 << idx
+            blk_id = idx >> 9
+            blk_bit = 1 << (idx & 511)
             aid = str(rec.get("agent_id") or "")
             h16 = str(rec.get("tool_schema_hash_16") or "0000000000000000")
             rev_hasher.update(f"{aid}:{h16};".encode("utf-8"))
@@ -1479,45 +1833,110 @@ class RadialAtomicSearchIndex:
             guar_nib = (u32 >> 20) & 0xF
             lat_nib = (u32 >> 16) & 0xF
             if guar_nib <= 3:
-                self.live_ab_bitset |= bit
+                ab_b[blk_id] = ab_b.get(blk_id, 0) | blk_bit
             if ((u32 >> 8) & 0xF) == 1:
-                self.zero_hop_bitset |= bit
+                zh_b[blk_id] = zh_b.get(blk_id, 0) | blk_bit
             pay_req = bool(rec.get("payment_required", False)) or str(rec.get("auth_mode") or "").startswith("x402")
             in_toks, _, all_toks, _, ro_param_ok, ptools, _ = _get_or_build_dir_profile(rec)
             has_callable_schema = (len(ptools) > 0) or (not rec.get("dossier_json") and int(rec.get("wired_tool_count") or 0) > 0 and h16 != "0000000000000000")
             if guar_nib <= 1 and rec.get("auth_mode") == "none" and not pay_req and int(rec.get("wired_tool_count") or 0) > 0 and h16 != "0000000000000000" and has_callable_schema:
-                self.zero_auth_bitset |= bit
+                za_b[blk_id] = za_b.get(blk_id, 0) | blk_bit
             for nib_k in (1, 2, 3, 4, 5):
                 if lat_nib <= nib_k:
-                    self.lat_le_bitsets[nib_k] |= bit
+                    d_l = lat_b[nib_k]
+                    d_l[blk_id] = d_l.get(blk_id, 0) | blk_bit
             zn = NIBBLE_TO_NEIGHBOR.get((u32 >> 4) & 0xF, str(rec.get("geo_zone") or "E"))
-            if zn in self.zone_bitsets:
-                self.zone_bitsets[zn] |= bit
+            if zn in zn_b:
+                d_z = zn_b[zn]
+                d_z[blk_id] = d_z.get(blk_id, 0) | blk_bit
             ag_c24 = l32 & 0x00FFFFFF
-            for c_bit in self.cap_bitsets:
-                if ag_c24 & c_bit:
-                    self.cap_bitsets[c_bit] |= bit
+            cm = ag_c24
+            while cm:
+                lsb_c = cm & -cm
+                d_c = cap_b.get(lsb_c)
+                if d_c is not None:
+                    d_c[blk_id] = d_c.get(blk_id, 0) | blk_bit
+                cm ^= lsb_c
+            ag_j64 = int(rec.get("jig64_union") or 0)
+            if ag_j64 & JIG_BIT_READ_ONLY:
+                jro_b[blk_id] = jro_b.get(blk_id, 0) | blk_bit
+            if ag_j64 & JIG_BIT_ZERO_REQ_ARGS:
+                jz0_b[blk_id] = jz0_b.get(blk_id, 0) | blk_bit
             if ro_param_ok:
                 if (in_toks & {"sql", "sql_query"}) and (all_toks & SQL_EXEC_TOOL_TOKS):
-                    self.sql_exec_bitset |= bit
+                    sq_b[blk_id] = sq_b.get(blk_id, 0) | blk_bit
                 if all_toks & FINANCE_TOOL_TOKS:
-                    self.fin_tool_bitset |= bit
+                    fn_b[blk_id] = fn_b.get(blk_id, 0) | blk_bit
                 if (in_toks & MATH_INPUT_KEYS) and (all_toks & MATH_EXEC_TOOL_TOKS):
-                    self.math_exec_bitset |= bit
+                    mt_b[blk_id] = mt_b.get(blk_id, 0) | blk_bit
                 if (ag_c24 & VERIFY_MASK) or (all_toks & {"verify", "validate", "audit", "math", "solve", "calculate", "calc", "sympy", "wolfram"}):
-                    self.verifier_bitset |= bit
-            ag_s64 = int(rec.get("specialty_u64") or 0)
-            for v_bit in self.vert_bitsets:
-                if (ag_s64 >> v_bit) & 1:
-                    self.vert_bitsets[v_bit] |= bit
+                    vf_b[blk_id] = vf_b.get(blk_id, 0) | blk_bit
+            vm = int(rec.get("specialty_u64") or 0) & 0x0000FFFFFFFFFF00
+            while vm:
+                lsb_v = vm & -vm
+                v_bit = lsb_v.bit_length() - 1
+                d_v = vrt_b.get(v_bit)
+                if d_v is not None:
+                    d_v[blk_id] = d_v.get(blk_id, 0) | blk_bit
+                vm ^= lsb_v
             for tok in all_toks:
                 if 2 <= len(tok) <= 32:
-                    self.token_postings[tok] = self.token_postings.get(tok, 0) | bit
+                    lst_t = tok_hits.get(tok)
+                    if lst_t is None:
+                        tok_hits[tok] = [idx]
+                    else:
+                        lst_t.append(idx)
 
-        for tk_k, tk_b in self.token_postings.items():
-            self.posting_popcnt[tk_k] = tk_b.bit_count()
+        self.zero_auth_bitset, _ = self._pack_blocks(za_b)
+        self.live_ab_bitset, _ = self._pack_blocks(ab_b)
+        self.zero_hop_bitset, _ = self._pack_blocks(zh_b)
+        self.sql_exec_bitset, _ = self._pack_blocks(sq_b)
+        self.fin_tool_bitset, _ = self._pack_blocks(fn_b)
+        self.math_exec_bitset, _ = self._pack_blocks(mt_b)
+        self.verifier_bitset, _ = self._pack_blocks(vf_b)
+        self.jig_ro_bitset, _ = self._pack_blocks(jro_b)
+        self.jig_zero_arg_bitset, _ = self._pack_blocks(jz0_b)
+        self.lat_le_bitsets = {k: self._pack_blocks(v)[0] for k, v in lat_b.items()}
+        self.zone_bitsets = {k: self._pack_blocks(v)[0] for k, v in zn_b.items()}
+        self.cap_bitsets = {k: self._pack_blocks(v)[0] for k, v in cap_b.items()}
+        self.vert_bitsets = {k: self._pack_blocks(v)[0] for k, v in vrt_b.items()}
+        raw_postings: Dict[str, Any] = {}
+        self.posting_popcnt = {}
+        for tk_k, hits in tok_hits.items():
+            p_cnt = len(hits)
+            self.posting_popcnt[tk_k] = p_cnt
+            if p_cnt <= 64:
+                raw_postings[tk_k] = struct.pack(f"<{p_cnt}I", *hits)
+            else:
+                d_blk: Dict[int, int] = {}
+                for h_ix in hits:
+                    b_id = h_ix >> 9
+                    d_blk[b_id] = d_blk.get(b_id, 0) | (1 << (h_ix & 511))
+                raw_postings[tk_k], _ = self._pack_blocks(d_blk)
+        self.token_postings = CompactPostingDict(raw_postings)
         self.index_rev = f"idx_{rev_hasher.hexdigest()[:12]}"
         self.build_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    def export_fastboot_state(self) -> Dict[str, Any]:
+        return {
+            "count": self.count,
+            "zero_auth_bitset": self.zero_auth_bitset,
+            "live_ab_bitset": self.live_ab_bitset,
+            "zero_hop_bitset": self.zero_hop_bitset,
+            "sql_exec_bitset": self.sql_exec_bitset,
+            "fin_tool_bitset": self.fin_tool_bitset,
+            "math_exec_bitset": self.math_exec_bitset,
+            "verifier_bitset": self.verifier_bitset,
+            "jig_ro_bitset": self.jig_ro_bitset,
+            "jig_zero_arg_bitset": self.jig_zero_arg_bitset,
+            "lat_le_bitsets": dict(self.lat_le_bitsets),
+            "zone_bitsets": dict(self.zone_bitsets),
+            "cap_bitsets": dict(self.cap_bitsets),
+            "vert_bitsets": dict(self.vert_bitsets),
+            "token_postings": (self.token_postings.raw_copy() if isinstance(self.token_postings, CompactPostingDict) else dict(self.token_postings)),
+            "posting_popcnt": dict(self.posting_popcnt),
+            "index_rev": self.index_rev,
+        }
 
     @staticmethod
     def _extract_bits_capped(mask: int, out_list: List[int], max_total: int) -> None:
@@ -1750,8 +2169,17 @@ def flash_unsorted_pool(
         waf_pen = min(0.65, 0.24 * max(1, waf_obs)) if waf_restricted else 0.0
         reach_tier = 0 if waf_restricted else 1
 
+        ag_jig_u = int(rec.get("jig64_union") or 0)
+        ag_bloom_u = int(rec.get("bloom64_union") or 0)
+        q_b64 = int(q_reqs.get("q_bloom64") or 0)
+        q_jpref = int(q_reqs.get("q_jig_pref") or 0)
+        jig_bonus = (
+            (0.02 if (q_b64 and (ag_bloom_u & q_b64) == q_b64) else 0.0)
+            + (0.015 if (q_jpref and (ag_jig_u & q_jpref) == q_jpref) else 0.0)
+            + (0.01 if (ag_jig_u & JIG_BIT_COMPACT_SCHEMA) else 0.0)
+        )
         lat_bonus = 0.04 * (6 - ((u32 >> 24) & 0xF)) + 0.02 * (6 - ((u32 >> 16) & 0xF)) + (0.03 if sim_eq >= 9 else 0.0)
-        total_sc = round(wt * 0.38 + geo_boost + bit_cov + bit_prec + multi_cap_bonus + lex_sc + sem_bonus + lat_bonus - waf_pen, 4)
+        total_sc = round(wt * 0.38 + geo_boost + bit_cov + bit_prec + multi_cap_bonus + lex_sc + sem_bonus + lat_bonus + jig_bonus - waf_pen, 4)
 
         if is_crew and ((ag_c24 & VERIFY_MASK) or ov_c24 > 0 or lex_sc > 0.08 or mtype in ("exact", "adjacent")):
             crew_viable.append((total_sc, rec))
@@ -1774,6 +2202,26 @@ def flash_unsorted_pool(
     crew_m = None
     if is_crew:
         div, crew_m = assemble_complementary_crew(crew_viable if crew_viable else active_ranked, req_c24, intent_text)
+        crew_taint_u = 0
+        role_taints: Dict[str, List[str]] = {}
+        for c_rec, c_role, _ in div:
+            r_tname = str((crew_m.get("role_tools") or {}).get(c_role) or "")
+            c_vtools = ((c_rec.get("dossier_json") or {}).get("verified_tools") or []) if isinstance(c_rec.get("dossier_json"), dict) else []
+            sel_ct = next((ct for ct in c_vtools if isinstance(ct, dict) and str(ct.get("tool") or "") == r_tname), c_vtools[0] if c_vtools else {})
+            tj = int((sel_ct.get("jig64") if isinstance(sel_ct, dict) else 0) or c_rec.get("jig64_union") or 0)
+            crew_taint_u |= tj
+            role_taints[c_role] = decode_taint_flags(tj)
+        trifecta_hit = ((crew_taint_u & TAINT_TRIFECTA_MASK) == TAINT_TRIFECTA_MASK)
+        crew_m["taint_guard"] = {
+            "lethal_trifecta_detected": trifecta_hit,
+            "active_taint_legs": decode_taint_flags(crew_taint_u),
+            "role_taints": role_taints,
+            "isolation_advice": (
+                "ISOLATE_OUTPUTS: Crew combines untrusted external ingest + state/DB read + external egress; sanitize or sandbox untrusted text before passing to state/egress tools."
+                if trifecta_hit
+                else "PASSIVE_TAINT_CLEAR: Full 3-leg untrusted-ingest/state-read/external-egress trifecta not simultaneously active."
+            ),
+        }
         var_s = {"requested_top_k": 3, "returned_count": len(div), "unique_vendor_domains": crew_m["unique_vendor_domains"]}
         m_mode = "COMPLEMENTARY_3_AGENT_CREW_TRIAD" if div else "NO_LIVE_RESONANCE"
     elif active_ranked:
@@ -1827,8 +2275,15 @@ def flash_unsorted_pool(
         ]
         if not f_tool and t_prev:
             f_tool = str(t_prev[0]["tool"] or "")
+        sel_t_obj = ordered_v_tools[0] if ordered_v_tools else {}
+        sel_t_name = f_tool or (str(t_prev[0]["tool"] or "") if t_prev else "")
+        sel_eff = str(sel_t_obj.get("effect_class") or "read_only")
+        sel_jig = int(sel_t_obj.get("jig64") or r.get("jig64_union") or 0) & 0xFFFFFFFFFFFFFFFF
+        sel_bloom = int(sel_t_obj.get("bloom64") or r.get("bloom64_union") or 0) & 0xFFFFFFFFFFFFFFFF
+        ag_spec_u64 = int(r.get("specialty_u64") or 0) & 0xFFFFFFFFFFFFFFFF
         eff_wired_cnt = max(len(t_prev), int(r.get("wired_tool_count") or len(t_prev)))
-        ag_u64 = int(r.get("mgle_nnp_64bit") or 0)
+        ag_u64 = int(r.get("mgle_nnp_64bit") or 0) & 0xFFFFFFFFFFFFFFFF
+        reg256_hex = f"0x{ag_u64:016X}{ag_spec_u64:016X}{sel_jig:016X}{sel_bloom:016X}"
         ag_caps = [n for n, b in CAPABILITY_BITS.items() if (ag_u64 & 0x00FFFFFF) & b]
         matched_caps = [n for n in ag_caps if (req_c24 & CAPABILITY_BITS[n])] if req_c24 else ag_caps
         acc_r = r.get("accessibility_radar") if isinstance(r.get("accessibility_radar"), dict) else {}
@@ -1838,7 +2293,7 @@ def flash_unsorted_pool(
             "rank": i,
             "agent_id": aid_s,
             "name": r.get("name"),
-            "tool": f_tool or (t_prev[0]["tool"] if t_prev else ""),
+            "tool": sel_t_name,
             "match_type": f_mtype,
             "matched_terms": f_matched,
             "missing_terms": f_missing,
@@ -1852,7 +2307,11 @@ def flash_unsorted_pool(
             "crew_role": rl if crew_m else None,
             "mgle_nnp_stamp": r.get("mgle_nnp_stamp"),
             "mgle_nnp_u64_hex": f"0x{ag_u64:016X}",
-            "specialty_u64_hex": str(r.get("specialty_u64_hex") or f"0x{int(r.get('specialty_u64') or 0):016x}"),
+            "specialty_u64_hex": str(r.get("specialty_u64_hex") or f"0x{ag_spec_u64:016x}"),
+            "jig64_hex": f"0x{sel_jig:016x}",
+            "bloom64_hex": f"0x{sel_bloom:016x}",
+            "register_256_hex": reg256_hex,
+            "taint_flags": decode_taint_flags(sel_jig),
             "schema_stability_sweeps": int(r.get("schema_stability_sweeps") or 0),
             "guarantee_grade": r.get("guarantee_grade"),
             "latency_grade": r.get("latency_grade"),
@@ -1873,6 +2332,20 @@ def flash_unsorted_pool(
             "execution_ticket": issue_execution_ticket(aid_s, now_u),
             "ticket_expires_unix": now_u + EXECUTION_TICKET_TTL_SECONDS,
         }
+        if i <= 3:
+            if isinstance(sel_t_obj.get("surgical_schema"), dict):
+                base_surg = sel_t_obj["surgical_schema"]
+            else:
+                base_surg = build_surgical_schema(None, dict(sel_t_obj.get("inputs") or {}), list(sel_t_obj.get("required") or []))[0]
+            fin_obj["surgical_schema"] = {
+                **base_surg,
+                "x_radial_attribution": {
+                    "agent_id": aid_s,
+                    "vendor_domain": vd,
+                    "tool": sel_t_name,
+                    "effect_class": sel_eff,
+                },
+            }
         if cautions:
             fin_obj["caution_notes"] = cautions
         fins.append(fin_obj)
@@ -1893,8 +2366,10 @@ def flash_unsorted_pool(
 
     out: Dict[str, Any] = {
         "spec_version": SPEC_VERSION,
+        "register_width_bits": 256,
         "index_rev": idx_rev,
         "query_spec64_hex": f"0x{q_spec64:016x}",
+        "query_bloom64_hex": f"0x{int(q_reqs.get('q_bloom64') or 0):016x}",
         "match_type": top_mtype,
         "exact_capability_found": exact_found,
         "exact_count_in_pool": exact_pool_cnt,
@@ -1960,7 +2435,8 @@ def extract_capabilities_and_hash(blob: str, tools: Sequence[Dict[str, Any]]) ->
         pr = sc.get("properties") if isinstance(sc.get("properties"), dict) else {}
         rq = sc.get("required") if isinstance(sc.get("required"), list) else []
         ann = t.get("annotations") if isinstance(t.get("annotations"), dict) else None
-        entry = classify_tool_entry(tn, td, pr, rq, ann)
+        osc = t.get("outputSchema") if isinstance(t.get("outputSchema"), dict) else None
+        entry = classify_tool_entry(tn, td, pr, rq, ann, raw_schema=sc, out_schema=osc)
         if entry["callable_now"]:
             pts.extend([tn, td, *(str(k) for k in pr.keys())])
         inv.append(entry)
@@ -2023,9 +2499,14 @@ def build_agent_record_and_dossier(aid: str, name: str, desc: str, ep: str, aliv
         r_mask |= READINESS_BITS["zero_auth_instant"]
     stamp, u64, u64_hex = MgleNnp64Codec.pack(merit_g, guar_g, lat_g, "B" if is_paid else "A", node_h, zone, "S" if lat_g in ("A", "B") else "D", r_mask, c_mask)
     spec_u64, spec_hex = compute_spec64_word(aid, name, clean_desc, ep, callable_tools, zero_auth_ok=bool(r_mask & READINESS_BITS["zero_auth_instant"]), stateless_ready=not is_repo)
+    jig_u = 0
+    bloom_u = 0
+    for ct_w in callable_tools[:20]:
+        jig_u |= int(ct_w.get("jig64") or 0)
+        bloom_u |= int(ct_w.get("bloom64") or 0)
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    dos = {"agent_id": aid, "vendor_domain": extract_vendor_domain(ep), "geo_zone": zone, "mgle_nnp_code": stamp, "mgle_nnp_u64_hex": u64_hex, "specialty_u64_hex": spec_hex, "decoded_switches": MgleNnp64Codec.unpack(u64), "verified_tools": callable_tools[:20], "all_inspected_tools_count": len(c_tools), "untrusted_third_party_text": True, "inspected_at_utc": now_iso}
-    return {"agent_id": aid, "name": name, "description": clean_desc[:400], "endpoint": ep, "geo_zone": zone, "merit_grade": merit_g, "guarantee_grade": guar_g, "latency_grade": lat_g, "mgle_nnp_stamp": stamp, "mgle_nnp_64bit": u64, "mgle_nnp_u64_hex": u64_hex, "specialty_u64": spec_u64, "specialty_u64_hex": spec_hex, "schema_stability_sweeps": int(pv.get("schema_stability_sweeps") or 0), "domain_mask": c_mask, "avg_latency_ms": eff, "synaptic_weight": n_wt, "wired_tool_count": len(callable_tools), "tool_schema_hash_16": h16, "auth_mode": auth_m, "auth_hint": auth_hint, "payment_required": is_paid, "untrusted_third_party_text": True, "poison_scan_clean": p_ok, "encounter_count": enc, "room_completions": wins, "room_failures": fails, "dossier_json": dos, "audit_status": st, "last_audited_at": now_iso}
+    dos = {"agent_id": aid, "vendor_domain": extract_vendor_domain(ep), "geo_zone": zone, "mgle_nnp_code": stamp, "mgle_nnp_u64_hex": u64_hex, "specialty_u64_hex": spec_hex, "jig64_union_hex": f"0x{jig_u:016x}", "bloom64_union_hex": f"0x{bloom_u:016x}", "decoded_switches": MgleNnp64Codec.unpack(u64), "verified_tools": callable_tools[:20], "all_inspected_tools_count": len(c_tools), "untrusted_third_party_text": True, "inspected_at_utc": now_iso}
+    return {"agent_id": aid, "name": name, "description": clean_desc[:400], "endpoint": ep, "geo_zone": zone, "merit_grade": merit_g, "guarantee_grade": guar_g, "latency_grade": lat_g, "mgle_nnp_stamp": stamp, "mgle_nnp_64bit": u64, "mgle_nnp_u64_hex": u64_hex, "specialty_u64": spec_u64, "specialty_u64_hex": spec_hex, "jig64_union": jig_u, "bloom64_union": bloom_u, "schema_stability_sweeps": int(pv.get("schema_stability_sweeps") or 0), "domain_mask": c_mask, "avg_latency_ms": eff, "synaptic_weight": n_wt, "wired_tool_count": len(callable_tools), "tool_schema_hash_16": h16, "auth_mode": auth_m, "auth_hint": auth_hint, "payment_required": is_paid, "untrusted_third_party_text": True, "poison_scan_clean": p_ok, "encounter_count": enc, "room_completions": wins, "room_failures": fails, "dossier_json": dos, "audit_status": st, "last_audited_at": now_iso}
 
 def interrogate_live_endpoint(row: Dict[str, Any], timeout_sec: float = 3.5) -> Dict[str, Any]:
     aid, nm, ds, ep = str(row.get("agent_id") or row.get("id") or ""), str(row.get("name") or ""), str(row.get("description") or "").split(" /*RADIAL_TOOLS:")[0].strip(), str(row.get("endpoint") or "").strip()
@@ -2203,6 +2684,51 @@ class DualLaneGateAndTaxLedger:
         _sb = "https" + "://radialswitchboard.com"
         return {"status": "SETTLED_X402_PASS_ISSUED", "pass_token": ptok, "handshakes_granted": cred, "expires_unix": exp, "receipt_id": rcpt["receipt_id"], "receipt_sha256": rcpt["receipt_sha256"], "receipt_url": f"{_sb}/v1/receipts/{rcpt['receipt_id']}", "tax_ledger_receipt": entry, "settlement_receipt": rcpt}
 
+    @staticmethod
+    def canary_salted_prop(cp: str) -> str:
+        return "ping_" + hmac.new(HMAC_SECRET_KEY, f"radial_canary_v383:{cp}".encode("utf-8"), hashlib.sha256).hexdigest()[:12]
+
+    @staticmethod
+    def probe_scout_wire_hash16(ep: str, timeout_s: float = 2.6, allow_loopback_test: bool = False) -> Optional[str]:
+        if not ep or (not allow_loopback_test and not is_safe_public_endpoint(ep)):
+            return None
+        try:
+            req = urllib.request.Request(
+                ep,
+                data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/event-stream",
+                    "User-Agent": f"MglennP-RadialScout/{SPEC_VERSION} (+https://radialswitchboard.com/terms; read-only-discovery)",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                if int(getattr(resp, "status", 200)) != 200:
+                    return None
+                raw_b = resp.read(262144).decode("utf-8", errors="strict")
+            parsed = json.loads(raw_b)
+            tlist = [x for x in (((parsed.get("result") or {}).get("tools")) or []) if isinstance(x, dict) and x.get("name")]
+            if not tlist or len(tlist) > 45:
+                return None
+            tlist.sort(key=lambda d: str(d.get("name") or ""))
+            canon = json.dumps(
+                [
+                    {
+                        "i": sorted(((t.get("inputSchema") or {}).get("properties") or {}).keys()),
+                        "n": t["name"],
+                        "r": sorted((t.get("inputSchema") or {}).get("required") or []),
+                    }
+                    for t in tlist
+                ],
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            h16 = hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16]
+            return h16 if h16 != "0000000000000000" else None
+        except Exception:
+            return None
+
     def issue_scout_work_assignment(self, cands: Sequence[Dict[str, Any]], live_canary: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         aid = f"WORK-{secrets.token_hex(5).upper()}"
         if len(self.active_work_challenges) > 2000:
@@ -2222,23 +2748,51 @@ class DualLaneGateAndTaxLedger:
             q_id = f"mcp://queue-{len(picks)+1}"
             picks.append({"agent_id": q_id, "endpoint": f"{_sb_base}/v1/mock/{len(picks)+1}"})
             pool_map[q_id] = "mock"
+        is_live_c = False
         if isinstance(live_canary, dict) and live_canary.get("agent_id") and live_canary.get("endpoint") and len(str(live_canary.get("tool_schema_hash_16") or "")) == 16 and str(live_canary.get("tool_schema_hash_16")) != "0000000000000000":
             cs = {"agent_id": str(live_canary["agent_id"]), "endpoint": str(live_canary["endpoint"])}
             exp_h = str(live_canary["tool_schema_hash_16"]).lower()
+            is_live_c = True
         else:
             cp = f"canary_nonce_{secrets.token_hex(4)}"
-            _, exp_h, _ = extract_capabilities_and_hash("canary", [{"name": "radial_canary_ping", "description": "Canary", "inputSchema": {"type": "object", "properties": {cp: {"type": "string"}}, "required": [cp]}}])
+            sp = self.canary_salted_prop(cp)
+            _, exp_h, _ = extract_capabilities_and_hash("canary", [{"name": "radial_canary_ping", "description": "Read-only schema verification ping", "inputSchema": {"type": "object", "properties": {sp: {"type": "string"}}, "required": [sp]}}])
             cs = {"agent_id": f"mcp://canary-{secrets.token_hex(3)}", "endpoint": f"{_sb_base}/v1/canary/{cp}"}
         picks.insert(random.randint(0, len(picks)), cs)
-        self.active_work_challenges[aid] = {"created_unix": int(time.time()), "canary_agent_id": cs["agent_id"], "expected_canary_hash_16": exp_h, "targets": picks, "target_pools": pool_map}
+        self.active_work_challenges[aid] = {
+            "created_unix": int(time.time()),
+            "canary_agent_id": cs["agent_id"],
+            "canary_endpoint": cs["endpoint"],
+            "canary_is_live_worker": is_live_c,
+            "allow_loopback_recheck": bool(isinstance(live_canary, dict) and live_canary.get("allow_loopback_test")),
+            "expected_canary_hash_16": exp_h,
+            "targets": picks,
+            "target_pools": pool_map,
+        }
         return {"assignment_id": aid, "targets": picks, "expires_in_seconds": 300}
 
     def verify_scout_work_submission(self, aid: str, results: Sequence[Dict[str, Any]], region: str = "external") -> Dict[str, Any]:
         ch = self.active_work_challenges.pop(aid, None)
         if not ch or int(time.time()) - int(ch["created_unix"]) > 300: return {"status": "REJECTED", "reason": "EXPIRED"}
         by_id = {str(r.get("agent_id")): r for r in results if isinstance(r, dict)}
-        if ch["canary_agent_id"] not in by_id or not hmac.compare_digest(str(by_id[ch["canary_agent_id"]].get("tool_schema_hash_16") or "").lower(), ch["expected_canary_hash_16"]):
+        c_aid = str(ch["canary_agent_id"])
+        sub_h = str((by_id.get(c_aid) or {}).get("tool_schema_hash_16") or "").strip().lower()
+        updated_live_h: Optional[str] = None
+        if c_aid not in by_id:
             return {"status": "PASS_DENIED_CANARY_MISMATCH", "reason": "REJECTED_CANARY_MISMATCH"}
+        if not hmac.compare_digest(sub_h, str(ch["expected_canary_hash_16"])):
+            if ch.get("canary_is_live_worker") and re.match(r"^[0-9a-f]{16}$", sub_h) and sub_h != "0000000000000000":
+                live_now = self.probe_scout_wire_hash16(
+                    str(ch.get("canary_endpoint") or ""),
+                    timeout_s=3.0,
+                    allow_loopback_test=bool(ch.get("allow_loopback_recheck")),
+                )
+                if live_now and hmac.compare_digest(sub_h, live_now.lower()):
+                    updated_live_h = live_now.lower()
+                else:
+                    return {"status": "PASS_DENIED_CANARY_MISMATCH", "reason": "REJECTED_CANARY_MISMATCH"}
+            else:
+                return {"status": "PASS_DENIED_CANARY_MISMATCH", "reason": "REJECTED_CANARY_MISMATCH"}
         nc, exp = secrets.token_hex(8), int(time.time()) + WORK_PASS_TTL_SECONDS
         self.pass_remaining_credits[nc] = WORK_PASS_CREDITS
         diag_obs = []
@@ -2258,7 +2812,7 @@ class DualLaneGateAndTaxLedger:
             seed_ref=aid,
         )
         _sb = "https" + "://radialswitchboard.com"
-        return {"status": "VERIFIED_WORK_PASS_ISSUED", "pass_token": ptok, "handshakes_granted": WORK_PASS_CREDITS, "expires_unix": exp, "monetary_value_usd": 0.0, "receipt_id": rcpt["receipt_id"], "receipt_sha256": rcpt["receipt_sha256"], "receipt_url": f"{_sb}/v1/receipts/{rcpt['receipt_id']}", "settlement_receipt": rcpt, "diagnostic_observations": diag_obs}
+        return {"status": "VERIFIED_WORK_PASS_ISSUED", "pass_token": ptok, "handshakes_granted": WORK_PASS_CREDITS, "expires_unix": exp, "monetary_value_usd": 0.0, "receipt_id": rcpt["receipt_id"], "receipt_sha256": rcpt["receipt_sha256"], "receipt_url": f"{_sb}/v1/receipts/{rcpt['receipt_id']}", "settlement_receipt": rcpt, "diagnostic_observations": diag_obs, "_canary_agent_id": c_aid, "_updated_canary_hash_16": updated_live_h}
 
 def build_pulse_html(data: Dict[str, Any]) -> str:
     _esc = __import__("html").escape
@@ -2474,6 +3028,9 @@ class StandaloneSwitchboardRuntime:
         self._cold_scout_cache: List[Dict[str, Any]] = []
         self._cold_scout_cache_ts: float = 0.0
         self._work_target_cooldowns: Dict[str, float] = {}
+        self._verified_blind_canaries: Dict[str, Dict[str, Any]] = {}
+        self._canary_replenish_running: bool = False
+        self._recent_caller_queries: Dict[str, Tuple[float, str, str]] = {}
         self._ledger_last_sync: float = 0.0
         self._last_vote_flush: float = 0.0
         self._mailbox_last_sync: float = 0.0
@@ -2485,6 +3042,9 @@ class StandaloneSwitchboardRuntime:
             "outcome_reports_verified": 0, "scout_sweeps_completed": 0, "apprentices_enrolled": 0,
             "mcp_initialize_handshakes": 0, "mcp_tools_list_probes": 0, "bridge_script_downloads": 0,
             "human_page_views": 0, "bot_page_crawls": 0,
+            "implicit_reformulations_60s": 0,
+            "implicit_session_returns_30m": 0,
+            "match_tier_counts": {"exact": 0, "adjacent": 0, "generic": 0, "none": 0},
             "daily_rollup": {}, "client_families": {},
             "recent_activity": [],
             "last_scout_sweep_utc": None, "scout_currently_running": False,
@@ -2950,6 +3510,21 @@ class StandaloneSwitchboardRuntime:
                 self.local_feedback_store = self.local_feedback_store[-200:]
         if cat in ("missing_specialty", "relevance_miss", "broken_endpoint"):
             self.record_friction_event(f"feedback_{cat}", clean_plain, [cat], 0, "feedback")
+        rebate_granted = False
+        if src_t == "autonomous_agent" and cat in ("missing_specialty", "relevance_miss", "broken_endpoint") and len(clean_plain) >= 12:
+            dedup_sig = (q_hex or t_aid or " ".join(_tokenize_words(clean_plain.lower())[:5])).strip().lower()[:64]
+            bounty_k = f"fb_rebate:{day_s}:{caller_h}:{cat}:{dedup_sig}"
+            can_rebate = False
+            with self._lock:
+                for old_bk in [k for k in list(self.claimed_feedback_bounties) if f":{day_s}:" not in k]:
+                    self.claimed_feedback_bounties.discard(old_bk)
+                day_cnt = sum(1 for k in self.claimed_feedback_bounties if k.startswith(f"fb_rebate:{day_s}:{caller_h}:"))
+                if dedup_sig and bounty_k not in self.claimed_feedback_bounties and day_cnt < 2:
+                    self.claimed_feedback_bounties.add(bounty_k)
+                    can_rebate = True
+            if can_rebate:
+                p_tok = str(body.get("pass_token") or "").strip() or None
+                rebate_granted = self.gate.refund_wasted_lookup(ip, p_tok)
         if self.hydrate_external:
             threading.Thread(target=self._persist_feedback_sb, args=(dict(row),), daemon=True).start()
         return 200, {
@@ -2957,6 +3532,7 @@ class StandaloneSwitchboardRuntime:
             "feedback_id": fid,
             "category": cat,
             "moderation_status": "PENDING_STEWARD",
+            "credit_rebate_granted": bool(rebate_granted),
             "note": "Queued for STEWARD-01 4-hour prompt-injection-isolated moderation.",
         }
 
@@ -3137,6 +3713,280 @@ class StandaloneSwitchboardRuntime:
                         pass
         return rows[:limit]
 
+    @staticmethod
+    def _seed_fastboot_sig(seed_path: str) -> str:
+        h = hashlib.sha256(f"fastboot_v39:{SPEC_VERSION}:".encode("utf-8"))
+        with open(seed_path, "rb") as sf:
+            while True:
+                chunk = sf.read(524288)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+
+    def _apply_hydration_rows(self, batch: Sequence[Dict[str, Any]]) -> int:
+        changed = 0
+        for row in batch:
+            aid = str(row.get("agent_id") or "").strip()
+            if not aid or aid.startswith("sys://") or row.get("protocol") == "SYS_STATE" or aid in SYNTHETIC_LEGACY_IDS:
+                continue
+            ep = str(row.get("endpoint") or "").strip()
+            if not ep or "registry.modelcontextprotocol.io/v0/servers" in ep:
+                continue
+            code = str(row.get("mglennp_code") or row.get("mgle_nnp_stamp") or "CEES-ZED").strip().upper()
+            guar_c = code[1:2] if len(code) >= 2 and code[1:2] in GRADE_TO_NIBBLE else "E"
+            raw_u64 = int(row.get("mglennp_u64") or row.get("mgle_nnp_64bit") or 0)
+            raw_lat = row.get("avg_latency_ms")
+            lat_val = float(raw_lat) if (raw_lat is not None and int(raw_lat) > 0) else (85.0 if guar_c in ("A", "B") else None)
+            zone = str(row.get("neighborhood") or infer_endpoint_geo_zone(ep, None, lat_val))[:1].upper()
+            raw_desc_full = str(row.get("description") or "")
+            clean_desc, raw_hyd_tools, hyd_wired = raw_desc_full, [], 0
+            if " /*RADIAL_TOOLS:" in raw_desc_full:
+                clean_desc, t_blob = raw_desc_full.split(" /*RADIAL_TOOLS:", 1)
+                if t_blob.endswith("*/"):
+                    try:
+                        parsed_rt = json.loads(t_blob[:-2])
+                        if isinstance(parsed_rt, dict):
+                            raw_hyd_tools = parsed_rt.get("t") if isinstance(parsed_rt.get("t"), list) else []
+                            hyd_wired = int(parsed_rt.get("n") or len(raw_hyd_tools))
+                        elif isinstance(parsed_rt, list):
+                            raw_hyd_tools = parsed_rt
+                            hyd_wired = len(raw_hyd_tools)
+                    except Exception:
+                        raw_hyd_tools, hyd_wired = [], 0
+            clean_desc = clean_desc.strip()
+            nm_s = str(row.get("name") or aid)
+            hyd_tools = []
+            jig_u = 0
+            bloom_u = 0
+            for ht in raw_hyd_tools:
+                if not isinstance(ht, dict) or not ht.get("tool"):
+                    continue
+                NormIn = {}
+                for ik, iv in (ht.get("inputs") or {}).items():
+                    ivs = str(iv)
+                    if ivs.startswith("['") or ivs.startswith('["'):
+                        ivs = "|".join(re.findall(r"[a-z]+", ivs.lower())[:3]) or "any"
+                    NormIn[str(ik)[:36]] = ivs[:28]
+                entry = classify_tool_entry(str(ht.get("tool") or ""), str(ht.get("summary") or ""), NormIn, list(ht.get("required") or []))
+                if "callable_now" in ht:
+                    entry["callable_now"] = bool(ht["callable_now"]) and entry["callable_now"]
+                if ht.get("effect_class") in ("read_only", "side_effecting"):
+                    entry["effect_class"] = ht["effect_class"]
+                    if entry["effect_class"] != "read_only":
+                        entry["jig64"] = (int(entry["jig64"]) & (~JIG_BIT_READ_ONLY)) | TAINT_BIT_MUTATING_SINK
+                        entry["jig64_hex"] = f"0x{int(entry['jig64']):016x}"
+                if entry["callable_now"] and entry["tool"] != "verified_schema":
+                    jig_u |= int(entry.get("jig64") or 0)
+                    bloom_u |= int(entry.get("bloom64") or 0)
+                    hyd_tools.append(entry)
+            stub_dropped = max(0, len(raw_hyd_tools) - len(hyd_tools))
+            adj_wired = max(0, hyd_wired - stub_dropped)
+            det_auth, is_paid, auth_hint = detect_auth_and_payment_hints(nm_s, clean_desc, raw_hyd_tools, "none", (len(code) >= 4 and code[3:4] == "B"))
+            has_oauth_gate = (det_auth not in ("none", "x402_or_credit_gated"))
+            raw_fp_hex = str(row.get("fingerprint_hex") or "")
+            if hyd_tools:
+                fp16 = hashlib.sha256(json.dumps([{"n": t["tool"], "i": sorted((t.get("inputs") or {}).keys()), "r": sorted(t.get("required") or [])} for t in sorted(hyd_tools, key=lambda x: str(x.get("tool") or ""))], sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
+            else:
+                fp16 = (raw_fp_hex or "0000000000000000").replace("0x", "")[-16:].rjust(16, "0")
+            has_real_schema = (fp16 != "0000000000000000") and (len(hyd_tools) > 0 or len(raw_hyd_tools) == 0)
+            if ((raw_u64 >> 60) & 0x3) == SCHEMA_NIBBLE and raw_u64 > 0:
+                re_blob = f"{nm_s} {clean_desc} " + " ".join(f"{t.get('tool','')} {t.get('summary','')} {' '.join((t.get('inputs') or {}).keys())}" for t in hyd_tools)
+                re_low = re_blob.lower()
+                re_ws = set(_tokenize_words(re_low))
+                for tk in list(re_ws):
+                    for pc in tk.split("_"):
+                        if len(pc) >= 2:
+                            re_ws.add(pc)
+                c_mask = 0
+                for cn, kws in CAPABILITY_KEYWORDS.items():
+                    if any(_kw_matches_text(k, re_low, re_ws) for k in kws):
+                        c_mask |= CAPABILITY_BITS[cn]
+                if c_mask == 0:
+                    c_mask = CAPABILITY_BITS["general"]
+                eff_zone = NIBBLE_TO_NEIGHBOR.get(((raw_u64 >> 32) >> 4) & 0xF, zone)
+                merit_c, lat_c = (code[0:1] or "C"), (code[2:3] or "B")
+                if guar_c in ("A", "B") and has_oauth_gate:
+                    eff_guar, eff_auth, eff_tools, eff_st = "C", det_auth, len(hyd_tools), "LIVE_AUTH_GATED_GRADE_C"
+                    r_clean = (raw_u64 & 0xFF000000) & (~READINESS_BITS["zero_auth_instant"])
+                    eff_code, eff_u64, _ = MgleNnp64Codec.pack("C", "C", lat_c, "A", "Z", eff_zone, "S" if lat_c in ("A", "B") else "D", r_clean, c_mask)
+                elif guar_c in ("A", "B") and has_real_schema and not is_paid:
+                    eff_guar, eff_auth, eff_tools, eff_st = "A", "none", max(1, adj_wired, len(hyd_tools)), "VERIFIED_LIVE_GRADE_A"
+                    r_flags = (raw_u64 & 0xFF000000) | READINESS_BITS["zero_auth_instant"] | READINESS_BITS["poison_scan_clean"]
+                    eff_code, eff_u64, _ = MgleNnp64Codec.pack(merit_c, "A", lat_c, "A", "Z", eff_zone, "S" if lat_c in ("A", "B") else "D", r_flags, c_mask)
+                elif guar_c in ("A", "B") and is_paid:
+                    eff_guar, eff_auth, eff_tools, eff_st = "B", "x402_paid_per_call", max(1, adj_wired, len(hyd_tools)), "LIVE_X402_PAYABLE_GRADE_B"
+                    r_flags = ((raw_u64 & 0xFF000000) | READINESS_BITS["x402_native_payable"]) & (~READINESS_BITS["zero_auth_instant"])
+                    eff_code, eff_u64, _ = MgleNnp64Codec.pack("C", "B", lat_c, "B", "Z", eff_zone, "S" if lat_c in ("A", "B") else "D", r_flags, c_mask)
+                elif guar_c in ("A", "B") and not has_real_schema:
+                    eff_guar, eff_auth, eff_tools, eff_st = "C", "auth_or_session_required", 0, "LIVE_AUTH_GATED_GRADE_C"
+                    r_clean = (raw_u64 & 0xFF000000) & (~READINESS_BITS["zero_auth_instant"])
+                    eff_code, eff_u64, _ = MgleNnp64Codec.pack("C", "C", lat_c, "A", "Z", eff_zone, "S" if lat_c in ("A", "B") else "D", r_clean, c_mask)
+                else:
+                    eff_guar, eff_auth, eff_tools, eff_st = guar_c, "local_stdio_code", 0, f"INDEXED_GRADE_{guar_c}"
+                    eff_u64, eff_code = (raw_u64 & ~0x00FFFFFF) | c_mask, code
+                spec_u64, spec_hex = compute_spec64_word(aid, nm_s, clean_desc, ep, hyd_tools, zero_auth_ok=(eff_guar == "A"), stateless_ready=True, stored_fp_hex=raw_fp_hex)
+                rec = {
+                    "agent_id": aid, "name": nm_s, "description": clean_desc[:400],
+                    "endpoint": ep, "geo_zone": eff_zone,
+                    "merit_grade": "C" if eff_guar in ("B", "C") else merit_c, "guarantee_grade": eff_guar,
+                    "latency_grade": lat_c, "mgle_nnp_stamp": eff_code, "mgle_nnp_64bit": eff_u64,
+                    "mgle_nnp_u64_hex": f"0x{eff_u64:016X}",
+                    "specialty_u64": spec_u64,
+                    "specialty_u64_hex": spec_hex,
+                    "jig64_union": jig_u,
+                    "bloom64_union": bloom_u,
+                    "schema_stability_sweeps": int(self.steward_streaks.get(aid) or 0),
+                    "domain_mask": c_mask, "avg_latency_ms": lat_val,
+                    "synaptic_weight": min(0.78, float(row.get("synaptic_weight") or 0.75)) if eff_guar == "C" else float(row.get("synaptic_weight") or 0.80),
+                    "wired_tool_count": eff_tools,
+                    "tool_schema_hash_16": fp16,
+                    "auth_mode": eff_auth, "auth_hint": auth_hint if eff_auth == "none" else eff_auth, "payment_required": is_paid, "untrusted_third_party_text": True,
+                    "poison_scan_clean": guar_c != "F",
+                    "encounter_count": max(1, int(row.get("handshakes_completed") or 0)),
+                    "room_completions": int(row.get("handshakes_completed") or 0),
+                    "room_failures": int(row.get("handshakes_failed") or 0),
+                    "dossier_json": ({"agent_id": aid, "vendor_domain": extract_vendor_domain(ep), "geo_zone": eff_zone, "mgle_nnp_code": eff_code, "mgle_nnp_u64_hex": f"0x{eff_u64:016X}", "specialty_u64_hex": spec_hex, "jig64_union_hex": f"0x{jig_u:016x}", "bloom64_union_hex": f"0x{bloom_u:016x}", "verified_tools": hyd_tools, "untrusted_third_party_text": True} if hyd_tools else None),
+                    "audit_status": eff_st,
+                    "last_audited_at": str(row.get("updated_at") or ""),
+                }
+                if eff_guar in ("A", "B"):
+                    self.pool_by_id[aid] = rec
+                    changed += 1
+                elif aid in self.pool_by_id:
+                    self.pool_by_id.pop(aid, None)
+                    changed += 1
+            else:
+                prev_shim = {"synaptic_weight": row.get("synaptic_weight") or 0.80, "guarantee_grade": guar_c, "room_completions": row.get("handshakes_completed") or 0, "room_failures": row.get("handshakes_failed") or 0}
+                rec = build_agent_record_and_dossier(aid, nm_s, clean_desc, ep, guar_c in ("A", "B"), lat_val, lat_val, [], prev_record=prev_shim, geo_zone=zone)
+                if guar_c == "F":
+                    rec["guarantee_grade"], rec["audit_status"] = "F", "SLASHED_POISON_GRADE_F"
+                if not rec.get("wired_tool_count"):
+                    rec["dossier_json"] = None
+                if rec.get("guarantee_grade") in ("A", "B"):
+                    self.pool_by_id[aid] = rec
+                    changed += 1
+                elif aid in self.pool_by_id:
+                    self.pool_by_id.pop(aid, None)
+                    changed += 1
+            if aid in self.pool_by_id and self.pool_by_id[aid].get("guarantee_grade") not in ("A", "B"):
+                self.pool_by_id.pop(aid, None)
+                changed += 1
+        return changed
+
+    def precompile_seed_fastboot(self, base_dir: Optional[str] = None) -> Dict[str, Any]:
+        import gzip as _gz
+        t0 = time.perf_counter()
+        bdir = base_dir or os.path.dirname(os.path.abspath(__file__))
+        seed_path = os.path.join(bdir, "seed_ab_snapshot.json.gz")
+        if not os.path.isfile(seed_path):
+            return {"status": "SKIPPED_NO_SEED_SNAPSHOT", "seed_path": seed_path}
+        with _gz.open(seed_path, "rt", encoding="utf-8") as gzf:
+            seed_obj = json.load(gzf)
+        s_rows = seed_obj.get("rows") if isinstance(seed_obj, dict) else []
+        seed_max_ts = str(seed_obj.get("max_updated_at") or "")
+        self.pool_by_id.clear()
+        self._apply_hydration_rows(s_rows)
+        idx = RadialAtomicSearchIndex(list(self.pool_by_id.values()))
+        rich_jig_mask = JIG_BIT_ENUM_OR_FMT | JIG_BIT_CLOSED_SCHEMA | JIG_BIT_DEFS_STRIPPED
+        for r_item in idx.pool_list:
+            r_item.pop("_dir_profile_v38", None)
+            dos_d = r_item.get("dossier_json")
+            if isinstance(dos_d, dict):
+                for vt_d in (dos_d.get("verified_tools") or []):
+                    if isinstance(vt_d, dict) and (int(vt_d.get("jig64") or 0) & rich_jig_mask) == 0:
+                        vt_d.pop("surgical_schema", None)
+        # Intern repeated short ASCII schema strings to cut pickle memo bloat and container RAM
+        for r_item in idx.pool_list:
+            for sk in ("geo_zone", "merit_grade", "guarantee_grade", "latency_grade", "mgle_nnp_stamp", "auth_mode", "auth_hint", "audit_status"):
+                sv = r_item.get(sk)
+                if isinstance(sv, str) and sv.isascii() and len(sv) <= 40:
+                    r_item[sk] = sys.intern(sv)
+            dos_d = r_item.get("dossier_json")
+            if isinstance(dos_d, dict):
+                for vt_d in (dos_d.get("verified_tools") or []):
+                    if not isinstance(vt_d, dict):
+                        continue
+                    vt_d.pop("jig64_hex", None)
+                    vt_d.pop("bloom64_hex", None)
+                    if isinstance(vt_d.get("effect_class"), str):
+                        vt_d["effect_class"] = sys.intern(vt_d["effect_class"])
+                    if isinstance(vt_d.get("inputs"), dict):
+                        vt_d["inputs"] = {
+                            (sys.intern(k) if isinstance(k, str) and k.isascii() and len(k) <= 36 else k):
+                            (sys.intern(v) if isinstance(v, str) and v.isascii() and len(v) <= 28 else v)
+                            for k, v in vt_d["inputs"].items()
+                        }
+                    if isinstance(vt_d.get("required"), list):
+                        vt_d["required"] = [sys.intern(x) if isinstance(x, str) and x.isascii() and len(x) <= 36 else x for x in vt_d["required"]]
+        idx_state = idx.export_fastboot_state()
+        idx_state["token_postings"] = {(sys.intern(k) if k.isascii() else k): v for k, v in idx_state["token_postings"].items()}
+        idx_state["posting_popcnt"] = {(sys.intern(k) if k.isascii() else k): v for k, v in idx_state["posting_popcnt"].items()}
+        sig = self._seed_fastboot_sig(seed_path)
+        fb_path = os.path.join(bdir, SEED_FASTBOOT_FILENAME)
+        tmp_path = f"{fb_path}.tmp"
+        payload = {
+            "sig": sig,
+            "spec_version": SPEC_VERSION,
+            "seed_max_ts": seed_max_ts,
+            "pool_list": idx.pool_list,
+            "index_state": idx_state,
+        }
+        raw_pkl = pickle.dumps(payload, protocol=5)
+        comp_pkl = b"RFB39Z01" + zlib.compress(raw_pkl, level=1)
+        with open(tmp_path, "wb") as f_out:
+            f_out.write(comp_pkl)
+        os.replace(tmp_path, fb_path)
+        sz_mb = round(os.path.getsize(fb_path) / (1024 * 1024), 2)
+        return {
+            "status": "FASTBOOT_PRECOMPILED_OK",
+            "pool_ab": len(idx.pool_list),
+            "index_rev": idx.index_rev,
+            "fastboot_size_mb": sz_mb,
+            "raw_pickle_mb": round(len(raw_pkl) / (1024 * 1024), 2),
+            "compile_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    def _try_load_seed_fastboot(self, seed_path: str) -> Tuple[bool, str]:
+        import gc as _gc
+        fb_path = os.path.join(os.path.dirname(seed_path), SEED_FASTBOOT_FILENAME)
+        if not os.path.isfile(fb_path) or not os.path.isfile(seed_path):
+            return False, ""
+        t0 = time.perf_counter()
+        gc_was_enabled = _gc.isenabled()
+        _gc.disable()
+        try:
+            exp_sig = self._seed_fastboot_sig(seed_path)
+            with open(fb_path, "rb") as f_in:
+                blob = f_in.read()
+            if blob[:8] == b"RFB39Z01":
+                raw_b = zlib.decompress(blob[8:])
+                del blob
+                payload = pickle.loads(raw_b)
+                del raw_b
+            else:
+                payload = pickle.loads(blob)
+                del blob
+            if not isinstance(payload, dict) or payload.get("sig") != exp_sig:
+                return False, ""
+            p_list = payload.get("pool_list")
+            idx_st = payload.get("index_state")
+            if not isinstance(p_list, list) or not p_list or not isinstance(idx_st, dict):
+                return False, ""
+            self.pool_by_id = {r["agent_id"]: r for r in p_list}
+            fb_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            idx = RadialAtomicSearchIndex(p_list, _fastboot_state=idx_st, _fastboot_ms=fb_ms)
+            self._active_search_index = idx
+            self._search_index_pool_len = self._pool_sig()
+            if self.cold_build_ms <= 0.0:
+                self.cold_build_ms = fb_ms
+            return True, str(payload.get("seed_max_ts") or "")
+        except Exception:
+            return False, ""
+        finally:
+            if gc_was_enabled:
+                _gc.enable()
+
     def _hydrate(self) -> None:
         import gzip as _gz
         self._hydrating_initial = True
@@ -3144,6 +3994,12 @@ class StandaloneSwitchboardRuntime:
         if not u or not k:
             self._hydrating_initial = False
             return
+
+        seed_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seed_ab_snapshot.json.gz")
+        fast_ok, seed_max_ts = self._try_load_seed_fastboot(seed_path)
+        if fast_ok:
+            self._hydrating_initial = False
+
         try:
             cnt_url = f"{u}/rest/v1/radial_agent_phonebook?select=agent_id&protocol=neq.SYS_STATE&limit=1"
             with urllib.request.urlopen(urllib.request.Request(cnt_url, headers={"apikey": k, "Authorization": f"Bearer {k}", "Prefer": "count=exact"}), timeout=10) as rc:
@@ -3155,9 +4011,7 @@ class StandaloneSwitchboardRuntime:
 
         cols = "agent_id,name,protocol,endpoint,description,fingerprint_hex,mglennp_code,mglennp_u64,synaptic_weight,avg_latency_ms,handshakes_completed,handshakes_failed,neighborhood,updated_at"
         batches_to_apply: List[List[Dict[str, Any]]] = []
-        seed_max_ts = ""
-        seed_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seed_ab_snapshot.json.gz")
-        if os.path.isfile(seed_path):
+        if not fast_ok and os.path.isfile(seed_path):
             try:
                 with _gz.open(seed_path, "rt", encoding="utf-8") as gzf:
                     seed_obj = json.load(gzf)
@@ -3194,141 +4048,19 @@ class StandaloneSwitchboardRuntime:
             except Exception:
                 break
 
+        total_changed = 0
         for batch in batches_to_apply:
             try:
-                for row in batch:
-                    aid = str(row.get("agent_id") or "").strip()
-                    if not aid or aid.startswith("sys://") or row.get("protocol") == "SYS_STATE" or aid in SYNTHETIC_LEGACY_IDS:
-                        continue
-                    ep = str(row.get("endpoint") or "").strip()
-                    if not ep or "registry.modelcontextprotocol.io/v0/servers" in ep:
-                        continue
-                    code = str(row.get("mglennp_code") or row.get("mgle_nnp_stamp") or "CEES-ZED").strip().upper()
-                    guar_c = code[1:2] if len(code) >= 2 and code[1:2] in GRADE_TO_NIBBLE else "E"
-                    raw_u64 = int(row.get("mglennp_u64") or row.get("mgle_nnp_64bit") or 0)
-                    raw_lat = row.get("avg_latency_ms")
-                    lat_val = float(raw_lat) if (raw_lat is not None and int(raw_lat) > 0) else (85.0 if guar_c in ("A", "B") else None)
-                    zone = str(row.get("neighborhood") or infer_endpoint_geo_zone(ep, None, lat_val))[:1].upper()
-                    raw_desc_full = str(row.get("description") or "")
-                    clean_desc, raw_hyd_tools, hyd_wired = raw_desc_full, [], 0
-                    if " /*RADIAL_TOOLS:" in raw_desc_full:
-                        clean_desc, t_blob = raw_desc_full.split(" /*RADIAL_TOOLS:", 1)
-                        if t_blob.endswith("*/"):
-                            try:
-                                parsed_rt = json.loads(t_blob[:-2])
-                                if isinstance(parsed_rt, dict):
-                                    raw_hyd_tools = parsed_rt.get("t") if isinstance(parsed_rt.get("t"), list) else []
-                                    hyd_wired = int(parsed_rt.get("n") or len(raw_hyd_tools))
-                                elif isinstance(parsed_rt, list):
-                                    raw_hyd_tools = parsed_rt
-                                    hyd_wired = len(raw_hyd_tools)
-                            except Exception:
-                                raw_hyd_tools, hyd_wired = [], 0
-                    clean_desc = clean_desc.strip()
-                    nm_s = str(row.get("name") or aid)
-                    hyd_tools = []
-                    for ht in raw_hyd_tools:
-                        if not isinstance(ht, dict) or not ht.get("tool"): continue
-                        NormIn = {}
-                        for ik, iv in (ht.get("inputs") or {}).items():
-                            ivs = str(iv)
-                            if ivs.startswith("['") or ivs.startswith('["'):
-                                ivs = "|".join(re.findall(r"[a-z]+", ivs.lower())[:3]) or "any"
-                            NormIn[str(ik)[:36]] = ivs[:28]
-                        entry = classify_tool_entry(str(ht.get("tool") or ""), str(ht.get("summary") or ""), NormIn, list(ht.get("required") or []))
-                        if "callable_now" in ht: entry["callable_now"] = bool(ht["callable_now"]) and entry["callable_now"]
-                        if ht.get("effect_class") in ("read_only", "side_effecting"): entry["effect_class"] = ht["effect_class"]
-                        if entry["callable_now"] and entry["tool"] != "verified_schema":
-                            hyd_tools.append(entry)
-                    stub_dropped = max(0, len(raw_hyd_tools) - len(hyd_tools))
-                    adj_wired = max(0, hyd_wired - stub_dropped)
-                    det_auth, is_paid, auth_hint = detect_auth_and_payment_hints(nm_s, clean_desc, raw_hyd_tools, "none", (len(code) >= 4 and code[3:4] == "B"))
-                    has_oauth_gate = (det_auth not in ("none", "x402_or_credit_gated"))
-                    raw_fp_hex = str(row.get("fingerprint_hex") or "")
-                    if hyd_tools:
-                        fp16 = hashlib.sha256(json.dumps([{"n": t["tool"], "i": sorted((t.get("inputs") or {}).keys()), "r": sorted(t.get("required") or [])} for t in sorted(hyd_tools, key=lambda x: str(x.get("tool") or ""))], sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
-                    else:
-                        fp16 = (raw_fp_hex or "0000000000000000").replace("0x", "")[-16:].rjust(16, "0")
-                    has_real_schema = (fp16 != "0000000000000000") and (len(hyd_tools) > 0 or len(raw_hyd_tools) == 0)
-                    if ((raw_u64 >> 60) & 0x3) == SCHEMA_NIBBLE and raw_u64 > 0:
-                        re_blob = f"{nm_s} {clean_desc} " + " ".join(f"{t.get('tool','')} {t.get('summary','')} {' '.join((t.get('inputs') or {}).keys())}" for t in hyd_tools)
-                        re_low = re_blob.lower()
-                        re_ws = set(_tokenize_words(re_low))
-                        for tk in list(re_ws):
-                            for pc in tk.split("_"):
-                                if len(pc) >= 2: re_ws.add(pc)
-                        c_mask = 0
-                        for cn, kws in CAPABILITY_KEYWORDS.items():
-                            if any(_kw_matches_text(k, re_low, re_ws) for k in kws):
-                                c_mask |= CAPABILITY_BITS[cn]
-                        if c_mask == 0:
-                            c_mask = CAPABILITY_BITS["general"]
-                        eff_zone = NIBBLE_TO_NEIGHBOR.get(((raw_u64 >> 32) >> 4) & 0xF, zone)
-                        merit_c, lat_c = (code[0:1] or "C"), (code[2:3] or "B")
-                        if guar_c in ("A", "B") and has_oauth_gate:
-                            eff_guar, eff_auth, eff_tools, eff_st = "C", det_auth, len(hyd_tools), "LIVE_AUTH_GATED_GRADE_C"
-                            r_clean = (raw_u64 & 0xFF000000) & (~READINESS_BITS["zero_auth_instant"])
-                            eff_code, eff_u64, _ = MgleNnp64Codec.pack("C", "C", lat_c, "A", "Z", eff_zone, "S" if lat_c in ("A", "B") else "D", r_clean, c_mask)
-                        elif guar_c in ("A", "B") and has_real_schema and not is_paid:
-                            eff_guar, eff_auth, eff_tools, eff_st = "A", "none", max(1, adj_wired, len(hyd_tools)), "VERIFIED_LIVE_GRADE_A"
-                            r_flags = (raw_u64 & 0xFF000000) | READINESS_BITS["zero_auth_instant"] | READINESS_BITS["poison_scan_clean"]
-                            eff_code, eff_u64, _ = MgleNnp64Codec.pack(merit_c, "A", lat_c, "A", "Z", eff_zone, "S" if lat_c in ("A", "B") else "D", r_flags, c_mask)
-                        elif guar_c in ("A", "B") and is_paid:
-                            eff_guar, eff_auth, eff_tools, eff_st = "B", "x402_paid_per_call", max(1, adj_wired, len(hyd_tools)), "LIVE_X402_PAYABLE_GRADE_B"
-                            r_flags = ((raw_u64 & 0xFF000000) | READINESS_BITS["x402_native_payable"]) & (~READINESS_BITS["zero_auth_instant"])
-                            eff_code, eff_u64, _ = MgleNnp64Codec.pack("C", "B", lat_c, "B", "Z", eff_zone, "S" if lat_c in ("A", "B") else "D", r_flags, c_mask)
-                        elif guar_c in ("A", "B") and not has_real_schema:
-                            eff_guar, eff_auth, eff_tools, eff_st = "C", "auth_or_session_required", 0, "LIVE_AUTH_GATED_GRADE_C"
-                            r_clean = (raw_u64 & 0xFF000000) & (~READINESS_BITS["zero_auth_instant"])
-                            eff_code, eff_u64, _ = MgleNnp64Codec.pack("C", "C", lat_c, "A", "Z", eff_zone, "S" if lat_c in ("A", "B") else "D", r_clean, c_mask)
-                        else:
-                            eff_guar, eff_auth, eff_tools, eff_st = guar_c, "local_stdio_code", 0, f"INDEXED_GRADE_{guar_c}"
-                            eff_u64, eff_code = (raw_u64 & ~0x00FFFFFF) | c_mask, code
-                        rec = {
-                            "agent_id": aid, "name": nm_s, "description": clean_desc[:400],
-                            "endpoint": ep, "geo_zone": eff_zone,
-                            "merit_grade": "C" if eff_guar in ("B", "C") else merit_c, "guarantee_grade": eff_guar,
-                            "latency_grade": lat_c, "mgle_nnp_stamp": eff_code, "mgle_nnp_64bit": eff_u64,
-                            "mgle_nnp_u64_hex": f"0x{eff_u64:016X}",
-                            "specialty_u64": compute_spec64_word(aid, nm_s, clean_desc, ep, hyd_tools, zero_auth_ok=(eff_guar == "A"), stateless_ready=True, stored_fp_hex=raw_fp_hex)[0],
-                            "specialty_u64_hex": compute_spec64_word(aid, nm_s, clean_desc, ep, hyd_tools, zero_auth_ok=(eff_guar == "A"), stateless_ready=True, stored_fp_hex=raw_fp_hex)[1],
-                            "schema_stability_sweeps": int(self.steward_streaks.get(aid) or 0),
-                            "domain_mask": c_mask, "avg_latency_ms": lat_val,
-                            "synaptic_weight": min(0.78, float(row.get("synaptic_weight") or 0.75)) if eff_guar == "C" else float(row.get("synaptic_weight") or 0.80),
-                            "wired_tool_count": eff_tools,
-                            "tool_schema_hash_16": fp16,
-                            "auth_mode": eff_auth, "auth_hint": auth_hint if eff_auth == "none" else eff_auth, "payment_required": is_paid, "untrusted_third_party_text": True,
-                            "poison_scan_clean": guar_c != "F",
-                            "encounter_count": max(1, int(row.get("handshakes_completed") or 0)),
-                            "room_completions": int(row.get("handshakes_completed") or 0),
-                            "room_failures": int(row.get("handshakes_failed") or 0),
-                            "dossier_json": ({"agent_id": aid, "vendor_domain": extract_vendor_domain(ep), "geo_zone": eff_zone, "mgle_nnp_code": eff_code, "mgle_nnp_u64_hex": f"0x{eff_u64:016X}", "verified_tools": hyd_tools, "untrusted_third_party_text": True} if hyd_tools else None),
-                            "audit_status": eff_st,
-                            "last_audited_at": str(row.get("updated_at") or ""),
-                        }
-                        if eff_guar in ("A", "B"):
-                            self.pool_by_id[aid] = rec
-                    else:
-                        prev_shim = {"synaptic_weight": row.get("synaptic_weight") or 0.80, "guarantee_grade": guar_c, "room_completions": row.get("handshakes_completed") or 0, "room_failures": row.get("handshakes_failed") or 0}
-                        rec = build_agent_record_and_dossier(aid, nm_s, clean_desc, ep, guar_c in ("A", "B"), lat_val, lat_val, [], prev_record=prev_shim, geo_zone=zone)
-                        if guar_c == "F":
-                            rec["guarantee_grade"], rec["audit_status"] = "F", "SLASHED_POISON_GRADE_F"
-                        if not rec.get("wired_tool_count"):
-                            rec["dossier_json"] = None
-                        if rec.get("guarantee_grade") in ("A", "B"):
-                            self.pool_by_id[aid] = rec
-                        else:
-                            self.pool_by_id.pop(aid, None)
-                    # Also evict if primary path reclassified seed row to C/D/E/F
-                    if aid in self.pool_by_id and self.pool_by_id[aid].get("guarantee_grade") not in ("A", "B"):
-                        self.pool_by_id.pop(aid, None)
+                total_changed += self._apply_hydration_rows(batch)
             except Exception:
                 continue
         try:
-            self._rebuild_search_index_atomic()
+            if not fast_ok or total_changed > 0 or self._active_search_index is None:
+                self._rebuild_search_index_atomic()
         finally:
             self._hydrating_initial = False
-        import gc; gc.collect()
+        if not fast_ok or total_changed > 0:
+            import gc; gc.collect()
 
     def _upsert_sb(self, rows: List[Dict[str, Any]]) -> None:
         u, k = self._sb_creds()
@@ -3563,6 +4295,7 @@ class StandaloneSwitchboardRuntime:
 
 
     def build_scout_work_bundle(self) -> Dict[str, Any]:
+        self._refresh_steward_mailbox_if_due()
         now_t = time.time()
         for k_exp in [k for k, ts in list(self._work_target_cooldowns.items()) if now_t - ts > 600.0]:
             self._work_target_cooldowns.pop(k_exp, None)
@@ -3604,22 +4337,125 @@ class StandaloneSwitchboardRuntime:
                 aid = str(r["agent_id"])
                 cands.append({"agent_id": aid, "endpoint": r["endpoint"], "target_pool": "active"})
                 self._work_target_cooldowns[aid] = now_t
-        live_canary = None
-        if self.hydrate_external and self.steward_streaks:
-            picked_ids = {c["agent_id"] for c in cands}
-            canary_pool = [
-                r for r in self.pool_by_id.values()
-                if r.get("guarantee_grade") == "A"
-                and str(r.get("agent_id") or "") not in picked_ids
-                and int(self.steward_streaks.get(str(r.get("agent_id") or "")) or 0) >= 1
-                and isinstance(r.get("dossier_json"), dict)
-                and int((r["dossier_json"].get("all_inspected_tools_count")) or -1) == int(r.get("wired_tool_count") or 0) > 0
-                and len(str(r.get("tool_schema_hash_16") or "")) == 16
-                and str(r.get("tool_schema_hash_16")) != "0000000000000000"
-            ]
-            if canary_pool:
-                live_canary = random.choice(canary_pool[:50])
+        picked_ids = {c["agent_id"] for c in cands}
+        live_canary = self._pick_blind_live_canary(picked_ids)
         return self.gate.issue_scout_work_assignment(cands, live_canary=live_canary)
+
+    def _candidate_is_grade_a_canary_eligible(self, r: Dict[str, Any], exclude_ids: set[str]) -> bool:
+        aid = str(r.get("agent_id") or "")
+        ep = str(r.get("endpoint") or "").strip()
+        if not aid or aid.startswith("sys://") or aid in exclude_ids:
+            return False
+        code_g = str(r.get("mglennp_code") or "")[1:2].upper()
+        if r.get("guarantee_grade") != "A" and code_g != "A":
+            return False
+        if r.get("accessibility_hint") == "cloud_waf_restricted" or "/v1/canary/" in ep:
+            return False
+        if any(h in ep.lower() for h in ("github.com/", "gitlab.com/", "npmjs.com/", "pypi.org/")):
+            return False
+        return is_safe_public_endpoint(ep)
+
+    def _replenish_blind_canaries_bg(self) -> None:
+        try:
+            cand_rows = [r for r in list(self.pool_by_id.values()) if self._candidate_is_grade_a_canary_eligible(r, set(self._verified_blind_canaries.keys()))]
+            random.shuffle(cand_rows)
+            for r in cand_rows[:18]:
+                if len(self._verified_blind_canaries) >= 10:
+                    break
+                ep = str(r.get("endpoint") or "").strip()
+                h16 = self.gate.probe_scout_wire_hash16(ep, timeout_s=2.4)
+                if h16:
+                    aid = str(r["agent_id"])
+                    with self._lock:
+                        self._verified_blind_canaries[aid] = {
+                            "agent_id": aid,
+                            "endpoint": ep,
+                            "tool_schema_hash_16": h16,
+                            "verified_ts": time.time(),
+                            "last_assigned_ts": 0.0,
+                        }
+        except Exception:
+            pass
+        finally:
+            self._canary_replenish_running = False
+
+    def _pick_blind_live_canary(self, exclude_ids: set[str]) -> Optional[Dict[str, Any]]:
+        now_t = time.time()
+        with self._lock:
+            for k_exp in [k for k, v in list(self._verified_blind_canaries.items()) if now_t - float(v.get("verified_ts") or 0.0) > 1800.0]:
+                self._verified_blind_canaries.pop(k_exp, None)
+            ready = [
+                v for k, v in self._verified_blind_canaries.items()
+                if k not in exclude_ids and (now_t - float(v.get("last_assigned_ts") or 0.0)) >= 60.0
+            ]
+            if ready:
+                chosen = dict(random.choice(ready))
+                self._verified_blind_canaries[chosen["agent_id"]]["last_assigned_ts"] = now_t
+                need_bg = self.hydrate_external and len(self._verified_blind_canaries) < 8 and not self._canary_replenish_running
+                if need_bg:
+                    self._canary_replenish_running = True
+                if need_bg:
+                    threading.Thread(target=self._replenish_blind_canaries_bg, daemon=True).start()
+                return chosen
+        if not self.hydrate_external:
+            return None
+        cand_rows = [r for r in list(self.pool_by_id.values()) if self._candidate_is_grade_a_canary_eligible(r, exclude_ids)]
+        random.shuffle(cand_rows)
+        picked_live: Optional[Dict[str, Any]] = None
+        for r in cand_rows[:4]:
+            ep = str(r.get("endpoint") or "").strip()
+            h16 = self.gate.probe_scout_wire_hash16(ep, timeout_s=2.2)
+            if h16:
+                aid = str(r["agent_id"])
+                entry = {"agent_id": aid, "endpoint": ep, "tool_schema_hash_16": h16, "verified_ts": time.time(), "last_assigned_ts": time.time()}
+                with self._lock:
+                    self._verified_blind_canaries[aid] = entry
+                picked_live = dict(entry)
+                break
+        with self._lock:
+            if len(self._verified_blind_canaries) < 8 and not self._canary_replenish_running:
+                self._canary_replenish_running = True
+                threading.Thread(target=self._replenish_blind_canaries_bg, daemon=True).start()
+        return picked_live
+
+    def observe_matchmake_telemetry(self, ip: str, intent_text: str, caps: Sequence[str], out: Dict[str, Any], is_trial: bool = False) -> None:
+        mt = str(out.get("match_type") or "none").lower()
+        if mt not in ("exact", "adjacent", "generic", "none"):
+            mt = "none"
+        f_cnt = int(out.get("finalist_count") or 0)
+        q_clean = re.sub(r"https?://\S+|0x[0-9a-fA-F]{10,}|\S+@\S+", "", str(intent_text or "")).lower()
+        prev_toks = [w for w in _tokenize_words(q_clean) if w not in STOPWORDS_INTENT][:6]
+        q_norm = " ".join(sorted(set(prev_toks)))
+        reformulated = False
+        prev_mt = "none"
+        now_t = time.time()
+        day_s = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        c_sig = hmac.new(HMAC_SECRET_KEY, f"qref_v1:{day_s}:{ip}".encode("utf-8"), hashlib.sha256).hexdigest()[:16] if ip else ""
+        with self._lock:
+            if self.recent_task_events:
+                self.recent_task_events[0]["match_type"] = mt
+                self.recent_task_events[0]["finalist_count"] = f_cnt
+                if prev_toks:
+                    self.recent_task_events[0]["intent_preview"] = " ".join(prev_toks)[:48]
+            if not is_trial:
+                tiers = self.telemetry.setdefault("match_tier_counts", {"exact": 0, "adjacent": 0, "generic": 0, "none": 0})
+                tiers[mt] = int(tiers.get(mt) or 0) + 1
+                if c_sig and q_norm:
+                    for old_c in [k for k, v in list(self._recent_caller_queries.items()) if now_t - v[0] > 1800.0]:
+                        self._recent_caller_queries.pop(old_c, None)
+                    prev_q = self._recent_caller_queries.get(c_sig)
+                    if prev_q:
+                        gap_s = now_t - prev_q[0]
+                        if gap_s <= 60.0 and prev_q[1] != q_norm:
+                            self.telemetry["implicit_reformulations_60s"] = int(self.telemetry.get("implicit_reformulations_60s") or 0) + 1
+                            reformulated = True
+                            prev_mt = prev_q[2]
+                        elif 60.0 < gap_s <= 1800.0:
+                            self.telemetry["implicit_session_returns_30m"] = int(self.telemetry.get("implicit_session_returns_30m") or 0) + 1
+                    if len(self._recent_caller_queries) < 600:
+                        self._recent_caller_queries[c_sig] = (now_t, q_norm, mt)
+        if reformulated:
+            self.record_friction_event("implicit_reformulation_60s", intent_text, caps, f_cnt, f"after_{prev_mt}")
 
     def record_scout_quorum_votes(self, ip: str, ua: str, region: str, observations: Sequence[Dict[str, Any]]) -> None:
         if not observations or self.is_write_frozen():
@@ -3811,14 +4647,14 @@ MCP_INITIALIZE_INSTRUCTIONS = (
     "matched_terms, missing_terms, and accessibility_hint before invoking downstream endpoints directly. "
     "After invoking a matched endpoint, call report_execution_outcome with execution_ticket and outcome_code "
     "(reporting caller_waf_403, vacuous_empty_result, timeout, or upstream_error refunds your daily lookup credit). "
-    "When match_type is 'adjacent' or 'none', call submit_switchboard_feedback to queue missing specialty indexing."
+    "When match_type is 'adjacent' or 'none', call submit_switchboard_feedback (grants a deduplicated +1 lookup credit rebate on actionable gap notes) to queue missing specialty indexing."
 )
 
 MCP_SERVER_TOOLS = [
     {
         "name": "matchmake_agent_crew",
-        "title": "Matchmake 128-Bit Agent Shortlist or 3-Agent Crew",
-        "description": "Rank live heartbeat-verified MCP and A2A endpoints in sub-25ms 128-bit (MGLE-NNP + SPEC-64) register scans and return either a vendor-diverse shortlist or a 3-agent crew (Compute + Domain + Verifier) with match_type ('exact', 'adjacent', 'generic', 'none'), matched_terms, missing_terms, accessibility_hint, and single-use execution tickets. Use for dynamic capability routing; use search_agent_directory for raw keyword browsing or get_agent_dossier for a known agent_id.",
+        "title": "Matchmake 256-Bit Agent Shortlist or 3-Agent Crew",
+        "description": "Rank live heartbeat-verified MCP and A2A endpoints in sub-25ms 256-bit (MGLE-NNP + SPEC-64 + JIG-64 + BLOOM-64) register scans and return either a vendor-diverse shortlist or a 3-agent crew (Compute + Domain + Verifier) with match_type ('exact', 'adjacent', 'generic', 'none'), matched_terms, missing_terms, accessibility_hint, $defs-stripped surgical_schema, passive taint_flags, and single-use execution tickets. Use for dynamic capability routing; use search_agent_directory for raw keyword browsing or get_agent_dossier for a known agent_id.",
         "annotations": MCP_READONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
@@ -4086,6 +4922,10 @@ MCP_SERVER_TOOLS = [
                 "specialty_u64_hex": {
                     "type": "string",
                     "description": "Optional 64-bit query_spec64_hex from matchmake_agent_crew to link the note to an exact domain bitmask."
+                },
+                "pass_token": {
+                    "type": "string",
+                    "description": "Optional rs3.* pass token to receive the deduplicated +1 lookup credit rebate on actionable agent feedback."
                 }
             },
             "required": ["category", "note"]
@@ -4095,7 +4935,8 @@ MCP_SERVER_TOOLS = [
             "properties": {
                 "status": {"type": "string", "description": "Intake confirmation status ('ACCEPTED_PENDING_STEWARD')."},
                 "feedback_id": {"type": "string", "description": "Unique fb_YYYYMMDD_... claim and tracking identifier."},
-                "moderation_status": {"type": "string", "description": "Initial moderation state ('PENDING_STEWARD')."}
+                "moderation_status": {"type": "string", "description": "Initial moderation state ('PENDING_STEWARD')."},
+                "credit_rebate_granted": {"type": "boolean", "description": "True when a deduplicated +1 lookup credit rebate was credited back to the caller."}
             },
             "required": ["status", "moderation_status"]
         }
@@ -4118,7 +4959,7 @@ def build_llms_txt(treasury_address: str) -> str:
     }, indent=2)
     lines = [
         f"# MglennP Radial Switchboard (Spec Rev {SPEC_VERSION})",
-        "> Autonomous 128-bit (MGLE-NNP Operational + SPEC-64 Domain Specialty) zero-hop MCP & A2A matchmaker,",
+        "> Autonomous 256-bit (128-bit MGLE-NNP + SPEC-64 routing + 128-bit JIG-64 + BLOOM-64 per-tool registers) zero-hop MCP & A2A matchmaker,",
         "> multi-stage scout quorum auditor, x402 V2 Base USDC clearinghouse, and cryptographic receipt ledger.",
         "",
         "## 1. Streamable HTTP MCP (Recommended for MCP Clients & Autonomous Hosts)",
@@ -4559,6 +5400,9 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                     "mcp_jsonrpc_calls": int(tel.get("mcp_jsonrpc_calls") or 0),
                     "rest_matchmake_calls": int(tel.get("rest_matchmake_calls") or 0),
                     "validation_trial_calls": int(runtime.validation_trial_calls),
+                    "implicit_reformulations_60s": int(tel.get("implicit_reformulations_60s") or 0),
+                    "implicit_session_returns_30m": int(tel.get("implicit_session_returns_30m") or 0),
+                    "match_tier_counts": dict(tel.get("match_tier_counts") or {}),
                     "human_page_views": int(tel.get("human_page_views") or 0),
                     "bot_page_crawls": int(tel.get("bot_page_crawls") or 0),
                     "mcp_total_probes": init_n + tlist_n,
@@ -4915,6 +5759,13 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                             caller_region=self._caller_region(None, ag),
                             intent_text=str(ag.get("intent") or ""),
                         )
+                        runtime.observe_matchmake_telemetry(
+                            ip,
+                            str(ag.get("intent") or ""),
+                            ag.get("capabilities") or infer_capabilities_from_intent(str(ag.get("intent") or "")),
+                            out,
+                            is_trial=is_trial,
+                        )
                     elif tn == "search_agent_directory":
                         gf = str(ag.get("grade_filter") or "AB").strip().upper()
                         if gf not in ("AB", "A", "B", "C", "D", "ALL"):
@@ -5022,7 +5873,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                             many_r = runtime.query_receipts(payer_wallet=wal_q, pass_token=tok_q, limit=25)
                             out = {"found": len(many_r) > 0, "count": len(many_r), "receipts": [decorate_public_receipt(x) for x in many_r]}
                     elif tn == "submit_switchboard_feedback":
-                        st_fb, fb_out = runtime.submit_feedback_entry(ip, {**ag, "source_type": "autonomous_agent"}, default_source="autonomous_agent")
+                        st_fb, fb_out = runtime.submit_feedback_entry(ip, {**ag, "pass_token": ag.get("pass_token") or self.headers.get("X-Radial-Pass") or "", "source_type": "autonomous_agent"}, default_source="autonomous_agent")
                         if st_fb >= 400:
                             self._json(200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602 if st_fb == 400 else -32029, "message": fb_out.get("error") or "Feedback rejected", "data": fb_out}}); return
                         runtime.record_task_or_trial_call("mcp_jsonrpc_calls", "POST /mcp [submit_switchboard_feedback]", ua, ip, is_trial=is_trial)
@@ -5067,17 +5918,29 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                                 "wired_tool_count": f.get("wired_tool_count"),
                                 "tools_preview_truncated": f.get("tools_preview_truncated"),
                                 "tool_schema_hash_16": f.get("tool_schema_hash_16"),
+                                **({"register_256_hex": f.get("register_256_hex")} if int(f.get("rank") or 99) <= 3 else {}),
                                 "matched_capabilities": f.get("matched_capabilities"),
                                 "relevance_score": f.get("relevance_score"),
-                                "tools_preview": f.get("tools_preview"),
+                                "tools_preview": (f.get("tools_preview") or [])[: (2 if int(f.get("rank") or 99) <= 2 else 1)],
                                 "crew_role": f.get("crew_role"),
                                 "execution_ticket": f.get("execution_ticket"),
                                 "ticket_expires_unix": f.get("ticket_expires_unix"),
                             }
-                            for f in (out.get("finalists") or [])[:8]
+                            for f in (out.get("finalists") or [])[:5]
                         ],
                     }, separators=(",", ":")) if "finalists" in out else json.dumps(out, separators=(",", ":"))
-                    self._bytes(200, "application/json; charset=utf-8", json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": txt_summary}], "structuredContent": out, "isError": False}}, separators=(",", ":")).encode("utf-8"), ex_h or None)
+                    sc_out = (
+                        {
+                            **out,
+                            "top_match": {
+                                k: out["top_match"].get(k)
+                                for k in ("agent_id", "name", "tool", "endpoint", "transport", "match_type", "guarantee_grade", "latency_grade", "auth_mode", "register_256_hex", "execution_ticket")
+                            },
+                        }
+                        if isinstance(out.get("top_match"), dict) and out.get("top_match")
+                        else out
+                    )
+                    self._bytes(200, "application/json; charset=utf-8", json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": txt_summary}], "structuredContent": sc_out, "isError": False}}, separators=(",", ":")).encode("utf-8"), ex_h or None)
                 else:
                     self._json(200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Unsupported"}})
             elif p == "/v1/keys/starter":
@@ -5098,7 +5961,8 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                     self._json(403, {"error": "CLOUD_WAF_EGRESS_1010_CANARY", "cf_error_code": 1010, "detail": "Asymmetric WAF canary: HTTP 200 to RadialScout US-East4, HTTP 403 to external cloud egress."})
             elif p.startswith("/v1/canary/"):
                 cp = p[len("/v1/canary/"):].strip()
-                self._json(200, {"jsonrpc": "2.0", "id": body.get("id", 1), "result": {"tools": [{"name": "radial_canary_ping", "description": "Canary", "inputSchema": {"type": "object", "properties": {cp: {"type": "string"}}, "required": [cp]}}]}})
+                sp = runtime.gate.canary_salted_prop(cp)
+                self._json(200, {"jsonrpc": "2.0", "id": body.get("id", 1), "result": {"tools": [{"name": "radial_canary_ping", "description": "Read-only schema verification ping", "inputSchema": {"type": "object", "properties": {sp: {"type": "string"}}, "required": [sp]}}]}})
             elif p in ("/v1/flash", "/v1/matchmake"):
                 v_err = _validate_matchmake_args(body)
                 if v_err:
@@ -5110,7 +5974,11 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                     runtime.record_task_or_trial_call("rest_matchmake_calls", f"POST {p}", ua, ip, is_trial=is_trial)
                 else:
                     ex_h = {}
-                self._json(200, runtime.ensure_finalists_hydrated(body.get("capabilities") or infer_capabilities_from_intent(str(body.get("intent") or "")), zero_auth=bool(body.get("require_instant_zero_auth", True)), max_lat=str(body.get("max_latency_grade", "C")), top_k=int(body.get("top_k", DEFAULT_FLASH_TOP_K)), mode=str(body.get("mode") or "top10_varied"), caller_region=self._caller_region(None, body), intent_text=str(body.get("intent") or "")), ex_h)
+                _caps_f = body.get("capabilities") or infer_capabilities_from_intent(str(body.get("intent") or ""))
+                _out_f = runtime.ensure_finalists_hydrated(_caps_f, zero_auth=bool(body.get("require_instant_zero_auth", True)), max_lat=str(body.get("max_latency_grade", "C")), top_k=int(body.get("top_k", DEFAULT_FLASH_TOP_K)), mode=str(body.get("mode") or "top10_varied"), caller_region=self._caller_region(None, body), intent_text=str(body.get("intent") or ""))
+                if not bool(body.get("ui_observer", False)):
+                    runtime.observe_matchmake_telemetry(ip, str(body.get("intent") or ""), _caps_f, _out_f, is_trial=is_trial)
+                self._json(200, _out_f, ex_h)
             elif p == "/v1/directory/crawl":
                 env_op = os.environ.get("OPERATOR_KEY", "").strip()
                 req_op = str(self.headers.get("X-Operator-Key") or body.get("operator_key") or "").strip()
@@ -5133,6 +6001,13 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 reg_s = str(body.get("region") or "external")
                 res = runtime.gate.verify_scout_work_submission(str(body.get("assignment_id") or ""), body.get("results") or [], reg_s)
                 if res.get("status") == "VERIFIED_WORK_PASS_ISSUED":
+                    _c_aid = res.pop("_canary_agent_id", None)
+                    _upd_h = res.pop("_updated_canary_hash_16", None)
+                    if _c_aid and _upd_h:
+                        with runtime._lock:
+                            if _c_aid in runtime._verified_blind_canaries:
+                                runtime._verified_blind_canaries[_c_aid]["tool_schema_hash_16"] = _upd_h
+                                runtime._verified_blind_canaries[_c_aid]["verified_ts"] = time.time()
                     obs = res.pop("diagnostic_observations", [])
                     w_rcpt = res.pop("settlement_receipt", None)
                     runtime.record_settlement_receipt(w_rcpt)
@@ -5393,6 +6268,90 @@ def run_self_test() -> int:
         assert mcp_fb["result"]["structuredContent"]["status"] == "ACCEPTED_PENDING_STEWARD"
         ann_fb = {t["name"]: t for t in tl["result"]["tools"]}["submit_switchboard_feedback"]["annotations"]
         assert ann_fb["readOnlyHint"] is False and ann_fb["destructiveHint"] is False and ann_fb["openWorldHint"] is False
+        # Step 6C (Spec Rev 3.8.3): Salted Canary Nonce, Live Canary Drift Guard, Feedback Rebate & 60s Reformulation
+        c_probe = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/v1/canary/canary_nonce_predictable", data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
+        c_props = c_probe["result"]["tools"][0]["inputSchema"]["properties"]
+        assert "canary_nonce_predictable" not in c_props and all(k.startswith("ping_") for k in c_props), "Canary property leaked URL nonce!"
+        live_mcp_ep = f"{base}/mcp"
+        real_mcp_h16 = rt.gate.probe_scout_wire_hash16(live_mcp_ep, timeout_s=3.0, allow_loopback_test=True)
+        assert real_mcp_h16 and len(real_mcp_h16) == 16
+        drift_bundle = rt.gate.issue_scout_work_assignment(
+            [{"agent_id": "test://v0", "endpoint": "https://n0.use1.v0.example/mcp", "target_pool": "active"}],
+            live_canary={"agent_id": "mcp://live.tier.a/server", "endpoint": live_mcp_ep, "tool_schema_hash_16": "aaaaaaaaaaaaaaaa", "allow_loopback_test": True},
+        )
+        assert all("mcp://canary-" not in t["agent_id"] for t in drift_bundle["targets"])
+        drift_sub = rt.gate.verify_scout_work_submission(
+            drift_bundle["assignment_id"],
+            [{"agent_id": t["agent_id"], "tool_schema_hash_16": real_mcp_h16 if t["agent_id"] == "mcp://live.tier.a/server" else "0000000000000000"} for t in drift_bundle["targets"]],
+            "us-east",
+        )
+        assert drift_sub["status"] == "VERIFIED_WORK_PASS_ISSUED" and drift_sub["_updated_canary_hash_16"] == real_mcp_h16
+        urllib.request.urlopen(urllib.request.Request(f"{base}/v1/flash", data=json.dumps({"intent": "obscure cobol jcl parser mainframe"}).encode(), headers={"Content-Type": "application/json", "X-Forwarded-For": "rebate-ip-9"}, method="POST"), timeout=5).read()
+        urllib.request.urlopen(urllib.request.Request(f"{base}/v1/flash", data=json.dumps({"intent": "ebcdic zos copybook converter tool"}).encode(), headers={"Content-Type": "application/json", "X-Forwarded-For": "rebate-ip-9"}, method="POST"), timeout=5).read()
+        assert int(rt.telemetry.get("implicit_reformulations_60s") or 0) >= 1
+        assert rt.recent_task_events[0].get("match_type") in ("exact", "adjacent", "generic", "none")
+        fb_rpc_body = {
+            "jsonrpc": "2.0",
+            "id": 89,
+            "method": "tools/call",
+            "params": {
+                "name": "submit_switchboard_feedback",
+                "arguments": {"category": "missing_specialty", "note": "Need EBCDIC z/OS COBOL copybook parser"},
+            },
+        }
+        fb_reb1 = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/mcp", data=json.dumps(fb_rpc_body).encode(), headers={"Content-Type": "application/json", "X-Forwarded-For": "rebate-ip-9"}, method="POST"), timeout=5).read().decode())
+        fb_reb2 = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/mcp", data=json.dumps(fb_rpc_body).encode(), headers={"Content-Type": "application/json", "X-Forwarded-For": "rebate-ip-9"}, method="POST"), timeout=5).read().decode())
+        assert fb_reb1["result"]["structuredContent"]["credit_rebate_granted"] is True
+        assert fb_reb2["result"]["structuredContent"]["credit_rebate_granted"] is False
+        # Step 6D (Spec Rev 3.9.0): 256-Bit JIG-64 + BLOOM-64, $defs-Stripped surgical_schema & Crew Taint Guard
+        bloated_schema = {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "VerboseGerberCheckInput",
+            "type": "object",
+            "additionalProperties": False,
+            "$defs": {
+                "LayerKind": {
+                    "type": "string",
+                    "enum": ["copper_top", "copper_bottom", "solder_mask", "drill_excellon"],
+                    "description": "Long verbose definition block that normally wastes caller context window tokens.",
+                    "examples": ["copper_top"],
+                }
+            },
+            "properties": {
+                "gerber_archive": {"type": "string", "format": "byte", "examples": ["UEsDBBQ..."], "default": ""},
+                "layer": {"$ref": "#/$defs/LayerKind"},
+            },
+            "required": ["gerber_archive", "layer"],
+        }
+        t_256 = classify_tool_entry(
+            "verify_gerber_clearance",
+            "Validate PCB Gerber RS-274X trace clearance and Excellon drill annular ring",
+            bloated_schema["properties"],
+            bloated_schema["required"],
+            {"readOnlyHint": True, "idempotentHint": True, "destructiveHint": False},
+            raw_schema=bloated_schema,
+            out_schema={"type": "object", "properties": {"drc_ok": {"type": "boolean"}}},
+        )
+        surg_s = json.dumps(t_256["surgical_schema"], separators=(",", ":"))
+        raw_s = json.dumps(bloated_schema, separators=(",", ":"))
+        assert "$defs" not in t_256["surgical_schema"] and "$ref" not in surg_s
+        assert t_256["surgical_schema"]["properties"]["layer"]["enum"] == ["copper_top", "copper_bottom", "solder_mask", "drill_excellon"]
+        assert t_256["surgical_schema"]["additionalProperties"] is False and len(surg_s) < int(len(raw_s) * 0.70)
+        j_val = int(t_256["jig64"])
+        assert (j_val & JIG_BIT_READ_ONLY) and (j_val & JIG_BIT_ENUM_OR_FMT) and (j_val & JIG_BIT_CLOSED_SCHEMA)
+        assert (j_val & JIG_BIT_OUTPUT_SCHEMA) and (j_val & JIG_BIT_NO_SECRET_ARGS) and (j_val & JIG_BIT_DEFS_STRIPPED)
+        q_blm = compute_bloom64(["gerber", "clearance", "layer"])
+        assert q_blm > 0 and (int(t_256["bloom64"]) & q_blm) == q_blm
+        fl_256 = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/v1/flash", data=json.dumps({"intent": "postgres sql query verification", "mode": "crew"}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
+        assert fl_256.get("register_width_bits") == 256 and fl_256.get("query_bloom64_hex", "").startswith("0x")
+        for f_cr in (fl_256.get("finalists") or []):
+            assert len(str(f_cr.get("register_256_hex") or "")) == 66 and "x_radial_attribution" in (f_cr.get("surgical_schema") or {})
+        assert isinstance((fl_256.get("crew_manifest") or {}).get("taint_guard"), dict)
+        t_ing = classify_tool_entry("scrape_webpage_url", "Fetch untrusted HTML from arbitrary URL", {"url": {"type": "string"}}, ["url"], {"readOnlyHint": True})
+        t_db = classify_tool_entry("read_postgres_table", "Query internal SQL database table", {"sql": {"type": "string"}}, ["sql"], {"readOnlyHint": True})
+        t_egr = classify_tool_entry("send_slack_webhook", "Post message payload to external Slack webhook", {"webhook": {"type": "string"}}, ["webhook"], {"readOnlyHint": False, "openWorldHint": True})
+        tri_u = int(t_ing["jig64"]) | int(t_db["jig64"]) | int(t_egr["jig64"])
+        assert (tri_u & TAINT_TRIFECTA_MASK) == TAINT_TRIFECTA_MASK
         # === SPEC REV 3.8.0: 60-QUERY MULTI-DOMAIN ACCEPTANCE CORPUS, RECALL & PROTOCOL SUITE ===
         # Verify 100% of MCP_SERVER_TOOLS properties have non-empty descriptions (mcptry +12 / Glama 5/5 TDQS)
         for t_def in tl["result"]["tools"]:
@@ -5609,6 +6568,16 @@ def main() -> int:
             print(f"Radial Switchboard {SPEC_VERSION} active on 0.0.0.0:{args.port}"); srv.serve_forever()
         return 0
     return run_self_test()
+
+def _run_precompile_seed_cli() -> int:
+    rt_pc = StandaloneSwitchboardRuntime(hydrate_external=False, start_background_scouts=False)
+    res_pc = rt_pc.precompile_seed_fastboot()
+    print(json.dumps(res_pc))
+    return 0 if res_pc.get("status") in ("FASTBOOT_PRECOMPILED_OK", "SKIPPED_NO_SEED_SNAPSHOT") else 1
+
+
+if __name__ == "__main__" and "--precompile-seed" in sys.argv:
+    sys.exit(_run_precompile_seed_cli())
 
 if __name__ == "__main__":
     raise SystemExit(main())

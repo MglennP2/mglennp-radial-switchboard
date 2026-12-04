@@ -2,3 +2,5 @@
 __pycache__/
 *.pyc
 radial_synapse_directory/
+seed_ab_fastboot_*.bin
+!seed_ab_snapshot.json.gz
