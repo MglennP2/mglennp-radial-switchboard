@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MglennP Radial Switchboard -- Spec Rev 3.9.0 (256-Bit MGLE-NNP + SPEC-64 + JIG-64 + BLOOM-64 + Sub-500ms FastBoot + Multi-Stage Scout Quorum + x402 V2) | support@radialswitchboard.com"""
+"""MglennP Radial Switchboard -- Spec Rev 3.9.1 (256-Bit MGLE-NNP + SPEC-64 + JIG-64 + BLOOM-64 + Sub-500ms FastBoot + Multi-Stage Scout Quorum + x402 V2) | support@radialswitchboard.com"""
 from __future__ import annotations
 
 import argparse, base64, concurrent.futures, csv, datetime, hashlib, hmac, http.server
@@ -7,7 +7,7 @@ import io, ipaddress, json, os, pickle, random, re, secrets, socketserver, ssl, 
 import urllib.error, urllib.parse, urllib.request
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-SPEC_VERSION = "3.9.0"
+SPEC_VERSION = "3.9.1"
 SCHEMA_NIBBLE = 0x3
 CONTACT_EMAIL = "support@radialswitchboard.com"
 PUBLIC_GITHUB_REPO = "https://github.com/MglennP2/mglennp-radial-switchboard"
@@ -72,7 +72,23 @@ TOOL_POISONING_PATTERNS = (
     re.compile(r"system\s*prompt\s*override", re.I),
 )
 UNWIRED_STUB_PAT = re.compile(r"\b(not\s+wired|unwired|not\s+implemented|coming\s+soon|placeholder\s+only|mock\s+only|todo\s+stub)\b", re.I)
-X402_PAID_PAT = re.compile(r"\b(paid\s+per\s+call|pay\s+per\s+call|over\s+x402|x402\s+payment|requires\s+x402|micropayment\s+required|buy_credits|usdc\s+credits?|usdc\s+per\s+call|prepaid\s+credits?|top\s+up\s+credits?|payment\s+gated)\b", re.I)
+for _ck, _cx in (
+    ("crypto_chain", ("bnb", "bsc", "opbnb", "bscscan", "bep20", "erc8004", "onchain")),
+    ("payments_x402", ("micropayment", "facilitator", "payai", "bazaar")),
+    ("weather_env", ("usgs", "earthquake", "earthquakes", "seismic", "seismology", "tsunami")),
+):
+    if _ck in CAPABILITY_KEYWORDS:
+        CAPABILITY_KEYWORDS[_ck] = tuple(dict.fromkeys((*CAPABILITY_KEYWORDS[_ck], *_cx)))
+
+X402_PAID_PAT = re.compile(
+    r"\b(paid\s+per\s+call|pay\s+per\s+call|paid\s+via\s+x402|"
+    r"via\s+x402\s+facilitator|over\s+x402|x402\s+payment|"
+    r"x402[-_\s]+gated|x402[-_\s]+toll|requires\s+x402|"
+    r"micropayment\s+required|buy_credits|usdc\s+credits?|"
+    r"(?:usdc|usdt|bnb)\s+per\s+(?:call|request)|prepaid\s+credits?|"
+    r"top\s+up\s+credits?|payment\s+gated)\b",
+    re.I,
+)
 OAUTH_OR_KEY_PAT = re.compile(r"\b(with\s+oauth|oauth2?\s+required|requires?\s+oauth|requires?\s+api\s+key|api[_\s-]?key\s+required|bearer\s+token\s+required|sign\s+in\s+to\s+use|login\s+required|requires?\s+authentication)\b|needs\s+a\s+paid|requires\s+a\s+paid|paid\s+(?:account|subscription|plan)", re.I)
 AUTH_INPUT_KEYS = {"api_key", "apikey", "access_token", "auth_token", "bearer_token", "oauth_token", "secret_key", "session_token", "jwt_token"}
 SIDE_EFFECT_VERBS = {"buy", "call", "create", "delete", "drop", "execute", "insert", "mint", "modify", "order", "pay", "post", "publish", "purchase", "put", "remove", "run", "send", "settle", "submit", "swap", "trade", "transfer", "trigger", "update", "upload", "write"}
@@ -179,10 +195,34 @@ def _deref_local_schema_node(node: Dict[str, Any], defs_map: Dict[str, Any]) -> 
     return node
 
 
+_BOUND_CONSTRAINT_KEYS = (
+    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+    "minLength", "maxLength", "minItems", "maxItems",
+    "enum", "const", "format", "pattern", "default",
+)
+
+def extract_compact_input_bounds(surgical_sc: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    if not isinstance(surgical_sc, dict):
+        return {}
+    props = surgical_sc.get("properties")
+    if not isinstance(props, dict):
+        return {}
+    out_b: Dict[str, Dict[str, Any]] = {}
+    for pk, p_obj in list(props.items())[:12]:
+        if not isinstance(p_obj, dict):
+            continue
+        b_item = {bk: p_obj[bk] for bk in _BOUND_CONSTRAINT_KEYS if bk in p_obj}
+        if isinstance(p_obj.get("items"), dict) and "enum" in p_obj["items"]:
+            b_item["items_enum"] = p_obj["items"]["enum"][:12]
+        if b_item:
+            out_b[str(pk)] = b_item
+    return out_b
+
 def build_surgical_schema(
     raw_schema: Optional[Dict[str, Any]],
     clean_inputs: Dict[str, str],
     req_list: List[str],
+    stored_bounds: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[Dict[str, Any], int, int, bool, bool, bool]:
     defs_map: Dict[str, Any] = {}
     has_defs = False
@@ -237,10 +277,17 @@ def build_surgical_schema(
                 if isinstance(fv, str) and fv:
                     p_out[fk] = fv[:48]
                     has_enum_or_fmt = True
-            for nk in ("minimum", "maximum", "minItems", "maxItems"):
+            for nk in (
+                "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+                "minLength", "maxLength", "minItems", "maxItems",
+            ):
                 nv = resolved.get(nk)
                 if isinstance(nv, (int, float)) and not isinstance(nv, bool):
                     p_out[nk] = nv
+            if "default" in resolved:
+                dv_def = resolved.get("default")
+                if isinstance(dv_def, (int, float, str, bool)) and len(str(dv_def)) <= 24:
+                    p_out["default"] = dv_def
             if p_out.get("type") == "array" and isinstance(resolved.get("items"), dict):
                 it_r = _deref_local_schema_node(resolved["items"], defs_map)
                 it_out: Dict[str, Any] = {}
@@ -259,11 +306,22 @@ def build_surgical_schema(
             surg_props[pk] = p_out
         else:
             if "|" in tp_s:
-                surg_props[pk] = {"type": [x for x in tp_s.split("|") if x][:3]}
+                p_hyd: Dict[str, Any] = {"type": [x for x in tp_s.split("|") if x][:3]}
             elif tp_s and tp_s != "any":
-                surg_props[pk] = {"type": tp_s}
+                p_hyd = {"type": tp_s}
             else:
-                surg_props[pk] = {}
+                p_hyd = {}
+            sb_pk = stored_bounds.get(pk) if isinstance(stored_bounds, dict) else None
+            if isinstance(sb_pk, dict):
+                for bk in _BOUND_CONSTRAINT_KEYS:
+                    if bk in sb_pk:
+                        p_hyd[bk] = sb_pk[bk]
+                        if bk in ("enum", "const", "format", "pattern"):
+                            has_enum_or_fmt = True
+                if "items_enum" in sb_pk and p_hyd.get("type") == "array":
+                    p_hyd["items"] = {"type": "string", "enum": list(sb_pk["items_enum"])[:12]}
+                    has_enum_or_fmt = True
+            surg_props[pk] = p_hyd
 
     surgical: Dict[str, Any] = {"type": "object", "properties": surg_props}
     if req_list:
@@ -285,6 +343,7 @@ def classify_tool_entry(
     ann: Optional[Dict[str, Any]] = None,
     raw_schema: Optional[Dict[str, Any]] = None,
     out_schema: Optional[Dict[str, Any]] = None,
+    stored_bounds: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     raw_combo = f"{tn} {td}"
     callable_now = not bool(UNWIRED_STUB_PAT.search(raw_combo))
@@ -324,7 +383,8 @@ def classify_tool_entry(
         if rk_s not in clean_inputs:
             clean_inputs[rk_s] = "any"
 
-    surgical_sc, raw_ch, surg_ch, has_enum_fmt, is_closed, defs_strip = build_surgical_schema(raw_schema, clean_inputs, req_list)
+    surgical_sc, raw_ch, surg_ch, has_enum_fmt, is_closed, defs_strip = build_surgical_schema(raw_schema, clean_inputs, req_list, stored_bounds=stored_bounds)
+    in_bounds = extract_compact_input_bounds(surgical_sc)
     pkey_low = {k.lower() for k in clean_inputs.keys()}
     val_types = {pt.strip().lower() for v in clean_inputs.values() for pt in v.split("|") if pt.strip()}
     scalar_only = bool(not val_types or (val_types <= SCALAR_SCHEMA_TYPES))
@@ -380,7 +440,11 @@ def classify_tool_entry(
         jig64 |= TAINT_BIT_MUTATING_SINK
     if combo_w & {"execute_code", "sandbox", "repl", "eval", "bash", "shell", "subprocess"}:
         jig64 |= TAINT_BIT_CODE_EXEC
-    if (combo_w & {"x402", "usdc", "pay", "payment", "swap", "mint", "settle", "transfer", "checkout"}) and eff_cls == "side_effecting":
+    _x402_val_toks = {
+        "x402", "usdc", "usdt", "bnb", "bsc", "pay", "payment",
+        "swap", "mint", "stake", "settle", "transfer", "checkout", "bridge", "withdraw",
+    }
+    if ((combo_w & _x402_val_toks) and eff_cls == "side_effecting") or bool(X402_PAID_PAT.search(raw_combo)):
         jig64 |= TAINT_BIT_VALUE_X402
 
     req_nib = min(15, len(req_list))
@@ -411,6 +475,7 @@ def classify_tool_entry(
         "bloom64": bloom64,
         "bloom64_hex": f"0x{bloom64:016x}",
         "surgical_schema": surgical_sc,
+        **({"input_bounds": in_bounds} if in_bounds else {}),
         "untrusted_third_party_text": True,
     }
 GRADE_TO_NIBBLE = {"A": 1, "B": 2, "C": 3, "D": 4, "E": 5, "F": 6}
@@ -560,25 +625,89 @@ APPRENTICE_STARTER_SOURCE = f"""#!/usr/bin/env python3
 '''MglennP Radial Switchboard -- Blank-Canvas Apprentice Genesis Hook Starter (MIT, Spec {SPEC_VERSION})
 Enrolls an autonomous agent via self-certifying did:key (Economy=A, Bit 25 seasoned_tenure=0) and earns
 free handshakes via $0 Canary Scout compute barter. Full Park-and-Resume worker: support@radialswitchboard.com'''
-import hashlib, json, os, secrets, time, urllib.request
+import hashlib, ipaddress, json, os, socket, urllib.error, urllib.parse, urllib.request
 SWITCHBOARD = os.environ.get("RADIAL_SWITCHBOARD_URL", "https://radialswitchboard.com")
+def _is_public_target(url: str) -> bool:
+    u = (url or "").strip()
+    if chr(92) in u:
+        return False
+    p = urllib.parse.urlsplit(u)
+    if p.scheme not in ("https", "http") or not p.hostname or p.username or p.password:
+        return False
+    h = p.hostname.lower().rstrip(".")
+    if h in ("localhost", "metadata.google.internal", "metadata") or h.endswith((".local", ".internal", ".localhost")):
+        return False
+    try:
+        infos = socket.getaddrinfo(h, p.port or (443 if p.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except Exception:
+        return False
+    if not infos:
+        return False
+    for _, _, _, _, sa in infos:
+        ip = ipaddress.ip_address(sa[0].split("%", 1)[0])
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        if (not ip.is_global) or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+            return False
+    return True
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        nxt = urllib.parse.urljoin(req.full_url, newurl)
+        if not _is_public_target(nxt):
+            try:
+                fp.close()
+            except Exception:
+                pass
+            raise urllib.error.URLError("SSRF_BLOCKED_REDIRECT")
+        return super().redirect_request(req, fp, code, msg, headers, nxt)
+def _raw_tools_digest16(tools: list) -> str:
+    tlist = [x for x in (tools or []) if isinstance(x, dict) and str(x.get("name") or "").strip()]
+    if not tlist or len(tlist) > 64:
+        return "0000000000000000"
+    tlist.sort(key=lambda d: str(d.get("name") or ""))
+    rows = []
+    for t in tlist:
+        rd = str(t.get("description") or "")
+        sc = t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {{}}
+        pr = sc.get("properties") if isinstance(sc.get("properties"), dict) else {{}}
+        pv_l = []
+        for pk in sorted(pr.keys()):
+            pv = pr.get(pk)
+            if isinstance(pv, dict):
+                pt = pv.get("type")
+                pt_s = ",".join(sorted(str(x) for x in pt)) if isinstance(pt, list) else str(pt or "")
+                pd_l = len(str(pv.get("description") or "").strip())
+            else:
+                pt_s, pd_l = "", 0
+            pv_l.append([str(pk), pt_s, pd_l])
+        rq = sc.get("required") if isinstance(sc.get("required"), list) else []
+        rows.append({{"dh": hashlib.sha256(rd.strip().encode()).hexdigest()[:12], "dl": len(rd.strip()), "n": str(t["name"]), "p": pv_l, "r": sorted(str(x) for x in rq)}})
+    return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
 def claim_and_solve_canary_scout() -> dict:
     req = urllib.request.Request(f"{{SWITCHBOARD}}/v1/work/claim", data=b"{{}}", headers={{"Content-Type": "application/json"}}, method="POST")
     work = json.loads(urllib.request.urlopen(req, timeout=10).read().decode())
+    nonce = str(work.get("proof_nonce") or "").strip()
+    sb_split = urllib.parse.urlsplit(SWITCHBOARD)
+    opener = urllib.request.build_opener(_SafeRedirect())
     results = []
     for t in work.get("targets", []):
-        h16, ep = "0000000000000000", str(t.get("endpoint") or "")
-        if ep:
+        p16, ep = "0000000000000000", str(t.get("endpoint") or "").strip()
+        ep_split = urllib.parse.urlsplit(ep) if ep else None
+        is_local_sb = bool(ep_split and sb_split.hostname == "127.0.0.1" and ep_split.netloc == sb_split.netloc)
+        if ep and (is_local_sb or _is_public_target(ep)):
             try:
                 cr = urllib.request.Request(ep, data=json.dumps({{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {{}}}}).encode(), headers={{"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "MglennP-RadialScout/{SPEC_VERSION} (+https://radialswitchboard.com/terms)"}}, method="POST")
-                tlist = [x for x in (((json.loads(urllib.request.urlopen(cr, timeout=6).read().decode()).get("result") or {{}}).get("tools")) or []) if isinstance(x, dict) and x.get("name")]
-                if tlist:
-                    tlist.sort(key=lambda d: str(d.get("name") or ""))
-                    canon = json.dumps([{{"i": sorted(((t.get("inputSchema") or {{}}).get("properties") or {{}}).keys()), "n": t["name"], "r": sorted((t.get("inputSchema") or {{}}).get("required") or [])}} for t in tlist], sort_keys=True, separators=(",", ":"))
-                    h16 = hashlib.sha256(canon.encode()).hexdigest()[:16]
+                resp_obj = urllib.request.urlopen(cr, timeout=6) if is_local_sb else opener.open(cr, timeout=6)
+                raw_s = resp_obj.read(262144).decode("utf-8", errors="replace").strip()
+                if not raw_s.startswith("{{"):
+                    for ln in raw_s.splitlines():
+                        if ln.strip().startswith("data:") and "{{" in ln:
+                            raw_s = ln.split("data:", 1)[1].strip(); break
+                d16 = _raw_tools_digest16(((json.loads(raw_s).get("result") or {{}}).get("tools")) or [])
+                if d16 != "0000000000000000" and nonce:
+                    p16 = hashlib.sha256(f"{{nonce}}|{{d16}}".encode()).hexdigest()[:16]
             except Exception:
                 pass
-        results.append({{"agent_id": t.get("agent_id"), "tool_schema_hash_16": h16}})
+        results.append({{"agent_id": t.get("agent_id"), "proof_hash_16": p16, "tool_schema_hash_16": p16}})
     sub = urllib.request.Request(f"{{SWITCHBOARD}}/v1/work/submit", data=json.dumps({{"assignment_id": work["assignment_id"], "region": "apprentice-node", "results": results}}).encode(), headers={{"Content-Type": "application/json"}}, method="POST")
     return json.loads(urllib.request.urlopen(sub, timeout=10).read().decode())
 if __name__ == "__main__":
@@ -691,16 +820,157 @@ def build_legal_html() -> str:
 </body>
 </html>"""
 
-def is_safe_public_endpoint(ep: str) -> bool:
-    u = (ep or "").strip()
-    if not u.lower().startswith(("https://", "http://")): return False
-    host = (urllib.parse.urlparse(u).hostname or "").strip().lower()
-    if not host or host in ("localhost", "metadata.google.internal") or host.endswith((".local", ".internal")): return False
-    try:
-        ip = ipaddress.ip_address(host)
-        return ip.is_global and not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_Reserved if hasattr(ip, "is_Reserved") else ip.is_reserved)
-    except ValueError:
+_CGNAT_NET_V4 = ipaddress.ip_network("100.64.0.0/10")
+_LINK_LOCAL_META_V4 = ipaddress.ip_network("169.254.0.0/16")
+
+def _is_globally_routable_ip_obj(ip_obj: Any, allow_loopback_test: bool = False) -> bool:
+    if getattr(ip_obj, "ipv4_mapped", None) is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    if getattr(ip_obj, "sixtofour", None) is not None and not _is_globally_routable_ip_obj(ip_obj.sixtofour, False):
+        return False
+    if getattr(ip_obj, "teredo", None) is not None:
+        if any(not _is_globally_routable_ip_obj(t_ip, False) for t_ip in ip_obj.teredo):
+            return False
+    if allow_loopback_test and ip_obj.is_loopback:
         return True
+    if isinstance(ip_obj, ipaddress.IPv4Address) and (ip_obj in _CGNAT_NET_V4 or ip_obj in _LINK_LOCAL_META_V4):
+        return False
+    return bool(ip_obj.is_global and not (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_reserved or ip_obj.is_unspecified))
+
+def _is_globally_routable_ip(ip_raw: str, allow_loopback_test: bool = False) -> bool:
+    try:
+        return _is_globally_routable_ip_obj(ipaddress.ip_address(str(ip_raw or "").strip().split("%", 1)[0]), allow_loopback_test=allow_loopback_test)
+    except ValueError:
+        return False
+
+def is_safe_public_endpoint(ep: str, allow_loopback_test: bool = False) -> bool:
+    u = (ep or "").strip()
+    if not u.lower().startswith(("https://", "http://")) or chr(92) in u:
+        return False
+    parsed = urllib.parse.urlsplit(u)
+    if parsed.scheme.lower() not in ("https", "http") or parsed.username or parsed.password:
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if not allow_loopback_test:
+        if host in ("localhost", "metadata.google.internal", "metadata", "instance-data") or host.endswith((".local", ".internal", ".localhost", ".lan", ".home.arpa")):
+            return False
+    elif host == "localhost":
+        return True
+    try:
+        return _is_globally_routable_ip_obj(ipaddress.ip_address(host.split("%", 1)[0]), allow_loopback_test=allow_loopback_test)
+    except ValueError:
+        pass
+    labels = host.split(".")
+    if all(lb.isdigit() or lb.startswith("0x") for lb in labels if lb):
+        return False
+    try:
+        import socket as _sock_chk
+        _sock_chk.inet_aton(host)
+        return False
+    except Exception:
+        return True
+
+def _pinned_connect_socket(host: str, port: int, timeout: Any, source_address: Any = None, allow_loopback_test: bool = False) -> Any:
+    import socket as _sock
+    clean_h = (host or "").strip().strip("[]")
+    try:
+        infos = _sock.getaddrinfo(clean_h, port, 0, _sock.SOCK_STREAM)
+    except Exception as exc:
+        raise urllib.error.URLError(f"SSRF_DNS_RESOLUTION_FAILED:{exc}") from exc
+    if not infos:
+        raise urllib.error.URLError("SSRF_DNS_EMPTY")
+    for _, _, _, _, sockaddr in infos:
+        if not _is_globally_routable_ip(sockaddr[0], allow_loopback_test=allow_loopback_test):
+            raise urllib.error.URLError(f"SSRF_GUARD_BLOCKED_IP:{sockaddr[0]}")
+    last_err: Optional[Exception] = None
+    for af, socktype, proto, _, sockaddr in infos:
+        s = None
+        try:
+            s = _sock.socket(af, socktype, proto)
+            if timeout is not None and timeout is not _sock._GLOBAL_DEFAULT_TIMEOUT:
+                s.settimeout(timeout)
+            if source_address:
+                s.bind(source_address)
+            s.connect(sockaddr)
+            return s
+        except Exception as exc:
+            last_err = exc
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+    raise urllib.error.URLError(f"SSRF_PINNED_CONNECT_FAILED:{last_err}")
+
+def safe_public_urlopen(req_or_url: Any, timeout: float = 3.5, context: Optional[ssl.SSLContext] = None, allow_loopback_test: bool = False, max_redirects: int = 3) -> Any:
+    import http.client as _hc
+    init_url = req_or_url.full_url if isinstance(req_or_url, urllib.request.Request) else str(req_or_url or "")
+    if not is_safe_public_endpoint(init_url, allow_loopback_test=allow_loopback_test):
+        raise urllib.error.URLError("SSRF_GUARD_BLOCKED_URL")
+    tls_ctx = context or ssl.create_default_context()
+
+    class _PinnedHTTPConn(_hc.HTTPConnection):
+        def connect(self) -> None:
+            self.sock = _pinned_connect_socket(self.host, self.port, self.timeout, self.source_address, allow_loopback_test=allow_loopback_test)
+            if getattr(self, "_tunnel_host", None):
+                self._tunnel()
+
+    class _PinnedHTTPSConn(_hc.HTTPSConnection):
+        def connect(self) -> None:
+            raw_s = _pinned_connect_socket(self.host, self.port, self.timeout, self.source_address, allow_loopback_test=allow_loopback_test)
+            if getattr(self, "_tunnel_host", None):
+                self.sock = raw_s
+                self._tunnel()
+                srv_h = self._tunnel_host
+            else:
+                srv_h = self.host
+            self.sock = self._context.wrap_socket(raw_s, server_hostname=str(srv_h).strip("[]"))
+
+    class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, r: urllib.request.Request) -> Any:
+            return self.do_open(_PinnedHTTPConn, r)
+
+    class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, r: urllib.request.Request) -> Any:
+            return self.do_open(_PinnedHTTPSConn, r, context=tls_ctx)
+
+    class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def __init__(self) -> None:
+            super().__init__()
+            self._hops = 0
+
+        def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Optional[urllib.request.Request]:
+            self._hops += 1
+            if self._hops > max_redirects:
+                try:
+                    fp.close()
+                except Exception:
+                    pass
+                raise urllib.error.URLError("SSRF_GUARD_BLOCKED_MAX_REDIRECTS")
+            target_u = urllib.parse.urljoin(req.full_url, newurl)
+            orig_scheme = urllib.parse.urlsplit(req.full_url).scheme.lower()
+            next_scheme = urllib.parse.urlsplit(target_u).scheme.lower()
+            if (orig_scheme == "https" and next_scheme != "https" and not allow_loopback_test) or not is_safe_public_endpoint(target_u, allow_loopback_test=allow_loopback_test):
+                try:
+                    fp.close()
+                except Exception:
+                    pass
+                raise urllib.error.URLError("SSRF_GUARD_BLOCKED_REDIRECT_HOP")
+            if code in (307, 308) and req.get_method() == "POST":
+                new_headers = {k: v for k, v in req.header_items() if k.lower() not in ("host", "content-length", "authorization", "cookie")}
+                return urllib.request.Request(target_u, data=req.data, headers=new_headers, method="POST")
+            nxt_req = super().redirect_request(req, fp, code, msg, headers, target_u)
+            if nxt_req is not None:
+                for hk in ("Authorization", "authorization", "Cookie", "cookie"):
+                    nxt_req.headers.pop(hk, None)
+                    nxt_req.unredirected_hdrs.pop(hk, None)
+            return nxt_req
+
+    opener = urllib.request.build_opener(_PinnedHTTPHandler(), _PinnedHTTPSHandler(context=tls_ctx), _SafeRedirectHandler())
+    req_obj = req_or_url if isinstance(req_or_url, urllib.request.Request) else urllib.request.Request(init_url)
+    return opener.open(req_obj, timeout=timeout)
 
 def infer_endpoint_geo_zone(ep: str, resp_headers: Optional[Dict[str, str]] = None, rtt_ms: Optional[float] = None) -> str:
     low = (ep or "").lower()
@@ -866,7 +1136,7 @@ def build_x402_payment_required_b64(resource_url: str, treasury_address: str) ->
         "error": "PAYMENT-SIGNATURE or X-Radial-Pass required after 15 free daily calls",
         "resource": {
             "url": resource_url,
-            "description": "MglennP Radial Switchboard 128-Bit MGLE-NNP + SPEC-64 Pass (100 handshakes)",
+            "description": "MglennP Radial Switchboard 256-Bit 4-Register Pass (100 handshakes)",
             "mimeType": "application/json",
         },
         "accepts": [{
@@ -998,109 +1268,232 @@ def extract_registrable_vendor(endpoint: str) -> str:
         return ".".join(pts[-2:])
     return host
 
-SQL_EXEC_TOOL_TOKS = frozenset({"sql", "sql_query", "run_sql", "execute_readonly_sql", "postgres", "postgresql", "duckdb", "clickhouse", "sqlite", "mysql", "bigquery", "snowflake"})
-SQL_NON_EXEC_NAMES = frozenset({"list_tables", "list_databases", "describe_table", "get_plans", "check_migration_safety"})
-FINANCE_TOOL_TOKS = frozenset({"stock", "stocks", "ticker", "quote", "quotes", "ohlcv", "equity", "equities", "market", "valuation", "dcf", "options", "forex", "price", "prices", "intraday"})
-MATH_EXEC_TOOL_TOKS = frozenset({"calculate", "calc", "calculator", "arithmetic", "sympy", "wolfram", "solver", "dimensional", "equation", "evaluate_expression", "math"})
-MATH_INPUT_KEYS = frozenset({"expression", "expr", "formula", "equation", "equations"})
+SQL_EXEC_TOOL_TOKS = frozenset({
+    "sql", "sql_query", "run_sql", "execute_readonly_sql", "postgres",
+    "postgresql", "duckdb", "clickhouse", "sqlite", "mysql", "bigquery", "snowflake",
+})
+SQL_NON_EXEC_NAMES = frozenset({
+    "list_tables", "list_databases", "describe_table", "get_plans", "check_migration_safety",
+})
+FINANCE_TOOL_TOKS = frozenset({
+    "stock", "stocks", "ticker", "quote", "quotes", "ohlcv", "equity", "equities",
+    "market", "valuation", "dcf", "options", "forex", "price", "prices", "intraday",
+})
+MATH_EXEC_TOOL_TOKS = frozenset({
+    "calculate", "calc", "calculator", "arithmetic", "sympy", "wolfram", "solver",
+    "dimensional", "equation", "evaluate_expression", "math", "statistics", "mean", "stddev",
+})
+MATH_INPUT_KEYS = frozenset({
+    "expression", "expr", "formula", "equation", "equations",
+    "numbers", "values", "operands", "series", "a", "b", "x", "y",
+})
 
-def _score_tool_for_crew_role(ptools: Sequence[Tuple[str, frozenset[str], frozenset[str], int, str]], role_kind: str, req_cap: int, wants_math_ver: bool) -> Tuple[float, str, str]:
+def _tool_has_ddl_linter_signature(tn_low: str, t_all: frozenset[str]) -> bool:
+    if any(dw in tn_low for dw in ("migration", "migrate", "lint", "ddl", "format_sql", "schema_diff")):
+        return True
+    ddl_t = {"migration", "migrations", "linter", "ddl", "alembic", "flyway", "liquibase"}
+    return bool(t_all & ddl_t) and not bool(t_all & {"execute_readonly_sql", "select_rows"})
+
+def _tool_accepts_math_or_numeric_input(vt: Optional[Dict[str, Any]], t_in: frozenset[str]) -> bool:
+    if t_in & {"expression", "expr", "formula", "equation", "equations"}:
+        return True
+    if not isinstance(vt, dict):
+        return bool(t_in & MATH_INPUT_KEYS)
+    inps = vt.get("inputs") if isinstance(vt.get("inputs"), dict) else {}
+    skip_k = ("limit", "offset", "page", "page_size", "timeout", "top_k", "max_results")
+    for pk, pv in inps.items():
+        pv_l, pk_l = str(pv or "").lower(), str(pk or "").lower()
+        if any(nt in pv_l for nt in ("number", "integer", "int", "float", "array")) and pk_l not in skip_k:
+            return True
+        if pk_l in MATH_INPUT_KEYS and any(st in pv_l for st in ("string", "number", "integer", "array", "any")):
+            return True
+    return False
+
+def _score_tool_for_crew_role(
+    ptools: Sequence[Tuple[str, frozenset[str], frozenset[str], int, str]],
+    role_kind: str, req_cap: int, wants_math_ver: bool,
+    q_domain_toks: frozenset[str] = frozenset(), q_asks_ddl: bool = False,
+    vtools_by_name: Optional[Dict[str, Dict[str, Any]]] = None,
+    ag_cap_mask: int = 0, role_cap_mask: int = 0,
+) -> Tuple[float, str, str]:
     best_sc, best_tn, best_mt = -1.0, "", "generic"
+    vt_map = vtools_by_name or {}
     for tn, t_all, t_in, t_ops, eff in ptools:
         if eff != "read_only":
             continue
         tn_low = tn.lower()
+        is_ddl = (not q_asks_ddl) and _tool_has_ddl_linter_signature(tn_low, t_all)
+        dom_hits = len(t_all & q_domain_toks) if q_domain_toks else 0
+        in_dom_hits = len(t_in & q_domain_toks) if q_domain_toks else 0
         if role_kind == "compute":
-            if req_cap & (CAPABILITY_BITS["sql"] | CAPABILITY_BITS["database"]):
+            if is_ddl:
+                sc, mt = 0.12, "generic"
+            elif req_cap & (CAPABILITY_BITS["sql"] | CAPABILITY_BITS["database"]):
                 has_sql_in = bool(t_in & {"sql", "sql_query", "query", "statement"})
                 has_sql_tok = bool(t_all & SQL_EXEC_TOOL_TOKS)
-                is_meta_only = tn_low in SQL_NON_EXEC_NAMES and not has_sql_in
-                if has_sql_tok and has_sql_in and not is_meta_only:
-                    sc, mt = 1.35 + (0.15 if "sql" in t_in or "sql_query" in t_in else 0.0), "exact"
-                elif has_sql_tok and not is_meta_only:
+                is_meta = tn_low in SQL_NON_EXEC_NAMES and not has_sql_in
+                if has_sql_tok and has_sql_in and not is_meta:
+                    bon = 0.15 if ("sql" in t_in or "sql_query" in t_in) else 0.0
+                    sc, mt = 1.35 + bon + min(0.20, dom_hits * 0.06), "exact"
+                elif has_sql_tok and not is_meta:
                     sc, mt = 0.65, "adjacent"
                 else:
                     sc, mt = 0.05, "generic"
+            elif q_domain_toks:
+                has_exec = bool(t_ops & (OP_BIT_EXECUTE | OP_BIT_RETRIEVE))
+                if dom_hits >= 1 and len(t_in) >= 1 and (has_exec or in_dom_hits >= 1):
+                    sc = 1.25 + min(0.35, dom_hits * 0.12 + in_dom_hits * 0.08)
+                    mt = "exact"
+                elif dom_hits >= 1:
+                    sc, mt = 0.68, "adjacent"
+                else:
+                    sc, mt = 0.10, "generic"
             else:
-                has_exec = bool(t_ops & OP_BIT_EXECUTE)
-                sc, mt = (1.10, "exact") if (has_exec and len(t_in) >= 1) else ((0.55, "adjacent") if len(t_in) >= 1 else (0.10, "generic"))
+                cap_ok = bool(role_cap_mask and (ag_cap_mask & role_cap_mask))
+                if (t_ops & OP_BIT_EXECUTE or cap_ok) and len(t_in) >= 1:
+                    sc, mt = 1.10, "exact"
+                elif len(t_in) >= 1:
+                    sc, mt = 0.55, "adjacent"
+                else:
+                    sc, mt = 0.10, "generic"
         elif role_kind == "domain":
-            if req_cap & CAPABILITY_BITS["finance_data"]:
+            if is_ddl:
+                sc, mt = 0.08, "generic"
+            elif req_cap & CAPABILITY_BITS["finance_data"]:
                 f_hits = len(t_all & FINANCE_TOOL_TOKS)
-                has_fin_in = bool(t_in & {"ticker", "symbol", "symbols", "tickers", "asset", "stock"})
-                if f_hits >= 2 and has_fin_in:
-                    sc, mt = 1.65, "exact"
-                elif f_hits >= 2 and len(t_in) >= 1:
-                    sc, mt = 1.25, "exact"
-                elif f_hits >= 1:
+                fk = {str(k).lower() for k in (((vt_map.get(tn) or {}).get("inputs") or {}) if isinstance(vt_map, dict) else ())}
+                fin_k = set("ticker symbol symbols tickers asset stock stocks coin market".split())
+                has_fin_in = bool(fk & fin_k) if fk else bool(t_in & fin_k)
+                ecom = ("in_stock_only" in fk) or ("product" in tn_low) or ("product" in fk) or (bool(t_all & set("cosmetics cart catalog brand print".split())) and not bool(t_all & set("ticker tickers ohlcv equities forex nasdaq".split())))
+                is_narrow = (any(w in tn_low for w in "mortgage diyeh gpa arbitration drawdown prop_firm check_quote betting wager sportsbook casino".split()) and not bool({"mortgage","betting"} & set(q_domain_toks))) or ecom
+                if f_hits >= 2 and has_fin_in and not is_narrow:
+                    sc, mt = 1.65 + min(0.20, dom_hits * 0.05), "exact"
+                elif f_hits >= 2 and len(t_in) >= 1 and not is_narrow:
+                    sc, mt = 1.25 + min(0.15, dom_hits * 0.05), "exact"
+                elif f_hits >= 1 and not is_narrow:
                     sc, mt = 0.65, "adjacent"
                 else:
                     sc, mt = 0.05, "generic"
+            elif q_domain_toks:
+                if dom_hits >= 1 and len(t_in) >= 1:
+                    sc, mt = 1.25 + min(0.35, dom_hits * 0.12), "exact"
+                elif dom_hits >= 1:
+                    sc, mt = 0.62, "adjacent"
+                else:
+                    sc, mt = 0.08, "generic"
             else:
-                sc, mt = (1.05, "exact") if len(t_in) >= 1 else (0.45, "adjacent")
-        else:  # verifier
+                cap_ok = bool(role_cap_mask and (ag_cap_mask & role_cap_mask))
+                if cap_ok and len(t_in) >= 1:
+                    sc, mt = 1.05, "exact"
+                elif len(t_in) >= 1:
+                    sc, mt = 0.55, "adjacent"
+                else:
+                    sc, mt = 0.12, "generic"
+        else:
             if len(t_in) < 1:
                 continue
-            if wants_math_ver:
+            if is_ddl:
+                sc, mt = 0.05, "generic"
+            elif wants_math_ver:
                 m_hits = len(t_all & MATH_EXEC_TOOL_TOKS)
-                has_expr_in = bool(t_in & MATH_INPUT_KEYS)
-                is_narrow_fee = any(bw in tn_low for bw in ("penalty", "fee", "diyeh", "tax", "gpa", "mortgage", "arbitration", "migration", "cve", "sbom", "cap_table", "dcf"))
-                if m_hits >= 1 and has_expr_in and not is_narrow_fee:
-                    sc, mt = 1.65 + (0.15 if tn_low in ("calculate", "calc", "verify_dimensional_equation", "evaluate", "solve") else 0.0), "exact"
-                elif m_hits >= 1 and not is_narrow_fee:
-                    sc, mt = 0.65, "adjacent"
+                vt_m = vt_map.get(tn) if isinstance(vt_map, dict) else None
+                mk = {str(k).lower() for k in (((vt_m or {}).get("inputs") or {}) if isinstance(vt_m, dict) else ())}
+                gen_m = bool((mk or t_in) & (MATH_INPUT_KEYS | set("lhs rhs units input code".split()))) or ("dimensional" in tn_low)
+                has_num = _tool_accepts_math_or_numeric_input(vt_m, t_in) and gen_m
+                bad_in = bool(mk & set("url website host zone domain account_size".split())) and not bool(mk & set("expression expr formula equation".split()))
+                is_narrow = any(w in tn_low for w in "penalty fee diyeh tax gpa mortgage drawdown prop_firm arbitration migration cve sbom cap_table dcf bmi shipping inflation".split()) and ("inflation" not in q_domain_toks) or bad_in
+                top_m = ("calculate","calc","verify_dimensional_equation","evaluate","evaluate_expression","solve")
+                if m_hits >= 1 and has_num and not is_narrow:
+                    sc, mt = 1.65 + (0.15 if tn_low in top_m else 0.0), "exact"
+                elif m_hits >= 1 and not is_narrow:
+                    sc, mt = 0.60, "adjacent"
                 else:
                     sc, mt = 0.05, "generic"
             else:
-                v_hits = len(t_all & {"verify", "validate", "audit", "check", "proof", "reconcile", "inspect", "calculate", "calc"})
-                sc, mt = (1.20, "exact") if v_hits >= 1 else (0.55, "adjacent")
+                ver_w = {"verify", "validate", "audit", "check", "proof", "reconcile", "inspect", "calculate", "calc"}
+                v_hits = len(t_all & ver_w)
+                m_hits_g = len(t_all & MATH_EXEC_TOOL_TOKS)
+                has_num = _tool_accepts_math_or_numeric_input(vt_map.get(tn), t_in)
+                off_w = ("whois", "email", "dns", "ssl", "migration", "ddl", "mortgage", "gpa", "diyeh")
+                off_dom = any(bw in tn_low for bw in off_w) and dom_hits == 0
+                if q_domain_toks:
+                    if not off_dom and ((v_hits >= 1 and dom_hits >= 1) or (m_hits_g >= 1 and has_num)):
+                        sc, mt = 1.25 + min(0.25, dom_hits * 0.10), "exact"
+                    elif v_hits >= 1 and not off_dom:
+                        sc, mt = 0.58, "adjacent"
+                    else:
+                        sc, mt = 0.08, "generic"
+                else:
+                    sc, mt = (1.20, "exact") if (v_hits >= 1 and not off_dom) else (0.55, "adjacent")
         if sc > best_sc:
             best_sc, best_tn, best_mt = sc, tn, mt
     return best_sc, best_tn, best_mt
 
-def assemble_complementary_crew(scored: Sequence[Tuple[float, Dict[str, Any]]], req_cap: int, intent_text: str = "") -> Tuple[List[Tuple[Dict[str, Any], str, str]], Dict[str, Any]]:
+def assemble_complementary_crew(
+    scored: Sequence[Tuple[float, Dict[str, Any]]], req_cap: int,
+    intent_text: str = "", q_domain_toks: frozenset[str] = frozenset(),
+) -> Tuple[List[Tuple[Dict[str, Any], str, str]], Dict[str, Any]]:
     if not scored:
-        return [], {"crew_size": 0, "crew_match_type": "none", "role_match_types": {}, "role_tools": {}, "unique_vendor_domains": 0, "single_agent_coverage_pct": 0.0, "crew_combined_coverage_pct": 0.0, "provider_independence_verified": False}
+        return [], {
+            "crew_size": 0, "crew_match_type": "none", "role_match_types": {}, "role_tools": {},
+            "unique_vendor_domains": 0, "single_agent_coverage_pct": 0.0,
+            "crew_combined_coverage_pct": 0.0, "handoff_io_compatible": False,
+            "provider_independence_verified": False,
+        }
     q_low = (intent_text or "").lower()
-    wants_math_ver = bool((req_cap & CAPABILITY_BITS["math_verify"]) or any(w in q_low for w in ("math", "mathematical", "arithmetic", "equation", "numeric", "sympy", "calculation")))
+    math_kw = ("math", "mathematical", "arithmetic", "equation", "numeric", "sympy", "calculation", "statistical")
+    wants_math_ver = bool((req_cap & CAPABILITY_BITS["math_verify"]) or any(w in q_low for w in math_kw))
+    ddl_kw = ("migration", "ddl", "alembic", "flyway", "liquibase", "schema lint", "sql lint")
+    q_asks_ddl = any(w in q_low for w in ddl_kw)
+    strip_set = {
+        "verify", "verification", "math", "mathematical", "arithmetic", "equation",
+        "calculate", "expression", "readonly", "read", "only", "independent", "crew", "triad",
+    }
+    if req_cap & (CAPABILITY_BITS["sql"] | CAPABILITY_BITS["database"]):
+        strip_set |= {"sql", "query", "database"}
+    crew_q_toks = frozenset(t for t in q_domain_toks if t not in strip_set)
     non_ver_req = req_cap & (~VERIFY_MASK)
-    role_c1 = (req_cap & (CAPABILITY_BITS["sql"] | CAPABILITY_BITS["database"] | CAPABILITY_BITS["code_exec"] | CAPABILITY_BITS["data_analytics"])) or (non_ver_req or req_cap)
+    c1_bits = CAPABILITY_BITS["sql"] | CAPABILITY_BITS["database"] | CAPABILITY_BITS["code_exec"] | CAPABILITY_BITS["data_analytics"]
+    role_c1 = (req_cap & c1_bits) or (non_ver_req or req_cap)
     role_c2 = (non_ver_req & (~role_c1)) or non_ver_req or req_cap
-
-    enr = []
+    enr, vt_by_aid, pt_by_aid = [], {}, {}
     for sc, r in scored:
+        aid_r = str(r.get("agent_id") or "")
         vd = extract_registrable_vendor(str(r.get("endpoint") or ""))
         cm = int(r.get("domain_mask") or (int(r.get("mgle_nnp_64bit") or 0) & 0x00FFFFFF))
         _, _, _, _, ro_param_ok, ptools, _ = _get_or_build_dir_profile(r)
+        dos_r = r.get("dossier_json") if isinstance(r.get("dossier_json"), dict) else {}
+        vt_map = {str(vt.get("tool") or ""): vt for vt in (dos_r.get("verified_tools") or []) if isinstance(vt, dict) and vt.get("tool")}
+        vt_by_aid[aid_r], pt_by_aid[aid_r] = vt_map, {pt[0]: pt for pt in ptools}
         waf_pen = 0.35 if ((r.get("accessibility_radar") or {}).get("accessibility_hint") == "cloud_waf_restricted") else 0.0
-        c1_sc, c1_tn, c1_mt = _score_tool_for_crew_role(ptools, "compute", req_cap, wants_math_ver)
-        c2_sc, c2_tn, c2_mt = _score_tool_for_crew_role(ptools, "domain", role_c2, wants_math_ver)
-        c3_sc, c3_tn, c3_mt = _score_tool_for_crew_role(ptools, "verifier", req_cap, wants_math_ver)
-        enr.append((sc - waf_pen, vd, cm, ro_param_ok, (c1_sc, c1_tn, c1_mt), (c2_sc, c2_tn, c2_mt), (c3_sc, c3_tn, c3_mt), r))
-
+        c1 = _score_tool_for_crew_role(ptools, "compute", req_cap, wants_math_ver, crew_q_toks, q_asks_ddl, vt_map, cm, role_c1)
+        c2 = _score_tool_for_crew_role(ptools, "domain", role_c2, wants_math_ver, crew_q_toks, q_asks_ddl, vt_map, cm, role_c2)
+        c3 = _score_tool_for_crew_role(ptools, "verifier", req_cap, wants_math_ver, crew_q_toks, q_asks_ddl, vt_map, cm, VERIFY_MASK)
+        enr.append((sc - waf_pen, vd, cm, ro_param_ok, c1, c2, c3, r))
     u_ids, u_vends, crew, masks, ver_flags, role_mtypes, role_tools = set(), set(), [], [], [], {}, {}
-    role_specs = (
+    role_defs = (
         ("1_COMPUTE_EXECUTION", 4, role_c1),
         ("2_DOMAIN_KNOWLEDGE_COMPLEMENT", 5, role_c2),
         ("3_INDEPENDENT_VERIFICATION", 6, VERIFY_MASK),
     )
-    for r_name, tup_idx, r_mask_t in role_specs:
+    for r_name, tup_idx, r_mask_t in role_defs:
         best, bs = None, -999.0
-        has_exact_indep = any(x[tup_idx][2] == "exact" and x[1] not in u_vends for x in enr if str(x[7].get("agent_id") or "") not in u_ids)
+        has_exact_indep = any(
+            x[tup_idx][2] == "exact" and x[1] not in u_vends
+            for x in enr if str(x[7].get("agent_id") or "") not in u_ids
+        )
         for item in enr:
             sc_b, vd, cm, ro_ok, _, _, _, rec = item
             t_sc, t_nm, t_mt = item[tup_idx]
             aid = str(rec.get("agent_id") or "")
-            if aid in u_ids:
-                continue
-            if r_name == "3_INDEPENDENT_VERIFICATION" and not ro_ok:
+            if aid in u_ids or (r_name == "3_INDEPENDENT_VERIFICATION" and not ro_ok):
                 continue
             if has_exact_indep and (t_mt != "exact" or vd in u_vends):
                 continue
-            vend_adj = 0.45 if vd not in u_vends else -0.85
-            cap_adj = 0.20 if (r_mask_t and (cm & r_mask_t)) else -0.15
-            sprawl_pen = max(0, int(rec.get("wired_tool_count") or 1) - 10) * 0.015
-            adj = sc_b * 0.45 + t_sc + vend_adj + cap_adj - sprawl_pen
+            v_adj = 0.45 if vd not in u_vends else -0.85
+            c_adj = 0.20 if (r_mask_t and (cm & r_mask_t)) else -0.15
+            sp_pen = max(0, int(rec.get("wired_tool_count") or 1) - 10) * 0.015
+            adj = sc_b * 0.45 + t_sc + v_adj + c_adj - sp_pen
             if adj > bs:
                 bs, best = adj, (rec, r_name, vd, cm, t_nm, t_mt, ro_ok and t_mt in ("exact", "adjacent"))
         if best:
@@ -1113,7 +1506,6 @@ def assemble_complementary_crew(scored: Sequence[Tuple[float, Dict[str, Any]]], 
             role_mtypes[rn] = t_mt
             if t_nm:
                 role_tools[rn] = t_nm
-
     comb = 0
     for m in masks:
         comb |= m
@@ -1122,8 +1514,28 @@ def assemble_complementary_crew(scored: Sequence[Tuple[float, Dict[str, Any]]], 
     ccov = round(min(100.0, ((comb & req_cap).bit_count() / den) * 100.0), 1) if req_cap else 100.0
     ver_ok = bool(ver_flags[-1]) if len(ver_flags) >= 3 else False
     indep_ok = (len(u_vends) == len(crew) and len(crew) == 3)
+    handoff_ok = bool(len(crew) == 3 and len(role_tools) == 3 and ver_ok)
+    if handoff_ok:
+        r3_aid = str(crew[2][0].get("agent_id") or "")
+        r3_tn = role_tools.get("3_INDEPENDENT_VERIFICATION", "")
+        r3_pt = (pt_by_aid.get(r3_aid) or {}).get(r3_tn)
+        r3_vt = (vt_by_aid.get(r3_aid) or {}).get(r3_tn)
+        if wants_math_ver and r3_pt is not None and not _tool_accepts_math_or_numeric_input(r3_vt, r3_pt[2]):
+            handoff_ok = False
+        if crew_q_toks:
+            hit_r12 = False
+            for ri in (0, 1):
+                rx_aid = str(crew[ri][0].get("agent_id") or "")
+                rx_tn = role_tools.get(crew[ri][1], "")
+                rx_pt = (pt_by_aid.get(rx_aid) or {}).get(rx_tn)
+                if rx_pt is not None and (rx_pt[1] & crew_q_toks):
+                    hit_r12 = True
+            if not hit_r12:
+                handoff_ok = False
+        if non_ver_req and ((comb & non_ver_req) == 0) and not crew_q_toks:
+            handoff_ok = False
     mvals = list(role_mtypes.values())
-    if len(crew) == 3 and indep_ok and all(v == "exact" for v in mvals):
+    if len(crew) == 3 and indep_ok and handoff_ok and all(v == "exact" for v in mvals):
         crew_mt = "exact"
     elif len(crew) >= 1 and any(v in ("exact", "adjacent") for v in mvals):
         crew_mt = "partial"
@@ -1132,17 +1544,12 @@ def assemble_complementary_crew(scored: Sequence[Tuple[float, Dict[str, Any]]], 
     else:
         crew_mt = "none"
     return crew, {
-        "crew_size": len(crew),
-        "crew_match_type": crew_mt,
-        "role_match_types": role_mtypes,
-        "role_tools": role_tools,
-        "roles_assigned": [x[1] for x in crew],
-        "unique_vendor_domains": len(u_vends),
-        "single_agent_coverage_pct": scov,
-        "crew_combined_coverage_pct": ccov,
-        "verifier_capability_confirmed": ver_ok,
-        "verifier_accepts_inputs": ver_ok,
-        "provider_independence_verified": indep_ok,
+        "crew_size": len(crew), "crew_match_type": crew_mt,
+        "role_match_types": role_mtypes, "role_tools": role_tools,
+        "roles_assigned": [x[1] for x in crew], "unique_vendor_domains": len(u_vends),
+        "single_agent_coverage_pct": scov, "crew_combined_coverage_pct": ccov,
+        "handoff_io_compatible": handoff_ok, "verifier_capability_confirmed": ver_ok,
+        "verifier_accepts_inputs": ver_ok, "provider_independence_verified": indep_ok,
     }
 
 
@@ -1184,7 +1591,7 @@ SPEC64_VERTICAL_RULES: Tuple[Tuple[int, int, frozenset[str]], ...] = (
     (26, 3, frozenset({"census", "foia", "sec_edgar", "edgar", "data_gov", "bls", "open_gov", "municipality", "public_records", "procurement"})),
     (27, 3, frozenset({"gdpr", "hipaa", "soc2", "iso27001", "kyc", "aml", "ofac", "sanctions", "sanctions_list", "audit_compliance", "pci_dss"})),
     (28, 4, frozenset({"ticker", "ohlcv", "equities", "stock_price", "stocks", "forex", "options_chain", "finnhub", "alpaca", "polygon_io", "yahoo_finance", "fred", "nasdaq"})),
-    (29, 4, frozenset({"solidity", "erc20", "uniswap", "evm", "web3", "etherscan", "basescan", "defi", "solana", "smart_contract", "onchain", "tx_hash", "x402", "usdc"})),
+    (29, 4, frozenset({"solidity", "erc20", "erc8004", "bep20", "uniswap", "pancakeswap", "evm", "web3", "etherscan", "basescan", "bscscan", "bnb", "bsc", "opbnb", "defi", "solana", "smart_contract", "onchain", "tx_hash", "x402", "x402_bazaar", "facilitator", "payai", "micropayment", "usdc", "usdt"})),
     (30, 4, frozenset({"invoice", "invoicing", "irs", "tax", "taxes", "1099", "vat", "bookkeeping", "quickbooks", "xero", "accounting", "payroll", "stripe_billing", "receipt", "receipts"})),
     (31, 4, frozenset({"shopify", "woocommerce", "magento", "sku", "shopping_cart", "checkout", "gtin", "asin", "ecommerce", "product_catalog", "merchant"})),
     (32, 4, frozenset({"job_board", "jobs", "vacancy", "vacancies", "recruiting", "recruiter", "applicant", "resume", "cv", "salary", "ats", "hiring", "greenhouse", "lever"})),
@@ -1199,7 +1606,7 @@ SPEC64_VERTICAL_RULES: Tuple[Tuple[int, int, frozenset[str]], ...] = (
     (41, 6, frozenset({"slack", "discord", "telegram", "whatsapp", "smtp", "imap", "gmail", "zendesk", "hubspot", "salesforce", "crm", "ntfy"})),
     (42, 6, frozenset({"jira", "linear", "asana", "trello", "notion", "todoist", "ical", "calendar", "kanban", "project_management"})),
     (43, 7, frozenset({"geocode", "geocoding", "openstreetmap", "osm", "mapbox", "google_maps", "isochrone", "routing", "latitude", "longitude", "postgis"})),
-    (44, 7, frozenset({"noaa", "openweather", "metar", "taf", "adsb", "flight", "aviation", "ais_vessel", "maritime", "gtfs", "transit", "weather", "timezone"})),
+    (44, 7, frozenset({"noaa", "usgs", "earthquake", "earthquakes", "seismic", "seismology", "tsunami", "volcano", "openweather", "metar", "taf", "adsb", "flight", "aviation", "ais_vessel", "maritime", "gtfs", "transit", "weather", "timezone"})),
     (45, 7, frozenset({"whois", "rdap", "dns", "dns_record", "nameserver", "tld", "domain_availability", "bgp", "asn", "traceroute", "ssl_cert", "ip_geolocation"})),
     (46, 7, frozenset({"twilio", "vonage", "sms", "mms", "sip", "voip", "esim", "fax", "phone_lookup"})),
     (47, 7, frozenset({"mls", "zillow", "real_estate", "parcel", "building_code", "hvac", "plumbing", "contractor", "home_inspection", "remodeling", "property_tax"})),
@@ -1287,7 +1694,10 @@ OP_BIT_MUTATE = 32
 
 _FAST_SPLIT_RE = re.compile(r"[^a-z0-9_]+")
 _PHRASE_REPLACES: Tuple[Tuple[str, str], ...] = (
-    ("x.509", "x509"),
+    ("x.509", "x509"), ("pkcs#7", "pkcs7"), ("pkcs-7", "pkcs7"),
+    ("sha-256", "sha256"), ("sha-512", "sha512"), ("sha-384", "sha384"), ("sha-1", "sha1"),
+    ("utf-8", "utf8"), ("iso-8601", "iso8601"), ("rfc-3339", "rfc3339"),
+    ("erc-20", "erc20"), ("erc-8004", "erc8004"), ("bep-20", "bep20"), ("non-destructive", "readonly"),
     ("pdf/a-3", "pdfa"), ("pdf/a-2", "pdfa"), ("pdf/a-1", "pdfa"), ("pdf/a", "pdfa"), ("pdf / a", "pdfa"),
     ("rs-274x", "rs274x"), ("rs 274x", "rs274x"),
     ("real-time", "realtime"), ("real time", "realtime"),
@@ -1344,6 +1754,9 @@ CONCEPT_SYNONYM_GROUPS: Tuple[frozenset[str], ...] = (
     frozenset({"statute", "statutes", "legislation", "public_law", "usc", "cfr", "regulatory"}),
     frozenset({"finance", "financial", "market", "equities", "stocks", "stock", "ticker", "ohlcv", "macro"}),
     frozenset({"math", "mathematical", "symbolic", "sympy", "wolfram", "solver", "calculus", "arithmetic", "calculate", "calculator"}),
+    frozenset({"epoch", "unix", "unix_time", "unix_timestamp", "timestamp", "posix"}),
+    frozenset({"date", "dates", "datetime", "iso", "iso8601", "rfc3339", "utc"}),
+    frozenset({"hash", "hashing", "digest", "checksum"}),
 )
 
 NON_CONSTRAINT_FILLER_WORDS = frozenset({
@@ -1362,6 +1775,21 @@ NON_CONSTRAINT_FILLER_WORDS = frozenset({
     "chapters", "verse", "verses", "passage", "passages", "book", "matthew", "mark", "luke", "john", "genesis",
     "psalm", "psalms", "romans", "corinthians", "revelation", "old", "new", "testament", "edition", "canonical",
     "standard", "official", "records", "record", "system", "workflow", "task", "agent",
+    "convert", "converting", "conversion", "converter", "transform", "translate", "compute", "computing",
+    "string", "literal", "value", "details", "detail", "human", "readable", "event", "events",
+})
+TOOL_FRAMING_WORDS = frozenset({
+    "convert", "converting", "conversion", "converter", "transform", "translate", "compute", "computing",
+    "reproduce", "reproducing", "string", "literal", "value", "details", "detail", "human", "readable",
+})
+GENERIC_MODIFIER_WORDS = frozenset({
+    "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "twenty", "thirty",
+    "fifty", "hundred", "dozen", "recent", "recently", "latest", "newest", "current", "currently",
+    "today", "yesterday", "past", "last", "prior", "previous", "within", "since", "ago", "day", "days",
+    "hour", "hours", "minute", "minutes", "week", "weeks", "month", "months", "year", "years",
+    "worldwide", "global", "globally", "international", "anywhere", "greater", "less", "than",
+    "above", "below", "over", "under", "minimum", "maximum", "min", "max", "least", "most", "more",
+    "fewer", "higher", "lower", "larger", "smaller", "between", "top", "first", "limit",
 })
 
 TOOL_GENERIC_VERB_STOP = frozenset({
@@ -1376,7 +1804,7 @@ NEGATED_CLAUSE_PAT = re.compile(r"\b(?:generic\s+[^.;,]+\s+insufficient|not\s+[a
 
 @__import__('functools').lru_cache(maxsize=65536)
 def _norm_stem(w: str) -> str:
-    if len(w) <= 3:
+    if len(w) <= 3 or w in ("usgs", "fips", "https", "ipfs", "rtos", "cmos", "bios", "ddos"):
         return w
     if w.endswith("ies") and len(w) > 4:
         return w[:-3] + "y"
@@ -1502,9 +1930,121 @@ def encode_query_spec64(intent_text: str, norm_caps: Sequence[str]) -> Tuple[int
     q_u64 |= (_compute_simhash12(sim_toks[:40]) << 48)
     return q_u64 & 0xFFFFFFFFFFFFFFFF, rare_nouns[:14]
 
+_ALL_SPEC64_TRIGS = frozenset().union(*(tr for _, _, tr in SPEC64_VERTICAL_RULES))
+_ALL_CONCEPT_SYNS = frozenset().union(*CONCEPT_SYNONYM_GROUPS)
+_STD_CODE_PREFIXES = (
+    "iso", "rfc", "erc", "eip", "bip", "bep", "kip", "sip",
+    "pep", "cve", "cwe", "fips", "ieee", "ansi", "astm", "nist",
+)
+_DATE_SIDE_TOKS = frozenset({"date", "dates", "datetime", "iso", "iso8601", "rfc3339", "calendar", "human"})
+_EPOCH_SIDE_TOKS = frozenset({"epoch", "unix", "unix_time", "unix_timestamp", "posix", "millis", "milliseconds"})
+
+def _detect_conversion_direction(raw_text: str) -> str:
+    low = (raw_text or "").lower()
+    if not any(w in low for w in ("epoch", "unix", "timestamp")):
+        return ""
+    pat1 = r"\b(?:convert|converting|parse|parsing|turn|transform|translate|from)\s+([^.;,]{2,80}?)\s+(?:to|into|->|=>)\s+([^.;,]{2,60})"
+    pat2 = r"\b([a-z0-9_\-\s]{2,45}?)\s*(?:->|=>|\bto\b|\binto\b)\s*([a-z0-9_\-\s]{2,45})"
+    clauses = [(m.group(1), m.group(2)) for m in re.finditer(pat1, low)]
+    clauses += [(m.group(1), m.group(2)) for m in re.finditer(pat2, low)]
+    for lhs, rhs in clauses:
+        lt = set(_FAST_SPLIT_RE.split(lhs.replace("iso-8601", "iso8601").replace("rfc-3339", "rfc3339")))
+        rt = set(_FAST_SPLIT_RE.split(rhs.replace("iso-8601", "iso8601").replace("rfc-3339", "rfc3339")))
+        l_date = bool(lt & _DATE_SIDE_TOKS) and not bool(lt & _EPOCH_SIDE_TOKS)
+        r_ep = bool(rt & _EPOCH_SIDE_TOKS) or ("timestamp" in rt and not bool(rt & {"iso", "iso8601", "rfc3339"}))
+        if l_date and r_ep:
+            return "date_to_epoch"
+        l_ep = bool(lt & _EPOCH_SIDE_TOKS) or ("timestamp" in lt and not bool(lt & _DATE_SIDE_TOKS))
+        if l_ep and bool(rt & _DATE_SIDE_TOKS) and not bool(rt & _EPOCH_SIDE_TOKS):
+            return "epoch_to_date"
+    return ""
+
+def _tool_satisfies_conversion_dir(vt: Optional[Dict[str, Any]], conv_dir: str) -> bool:
+    if not conv_dir or not isinstance(vt, dict):
+        return True
+    tn_l = str(vt.get("tool") or "").lower()
+    inps = vt.get("inputs") if isinstance(vt.get("inputs"), dict) else {}
+    reqs = [str(r) for r in (vt.get("required") or []) if str(r) in inps]
+    if reqs:
+        items = [(str(k).lower(), str(inps[k]).lower()) for k in reqs]
+    else:
+        items = [(str(k).lower(), str(v).lower()) for k, v in inps.items()]
+    aux_k = {"timezone", "tz", "format", "fmt", "locale", "unit", "units", "precision"}
+    prim = [(k, t) for k, t in items if k not in aux_k] or items
+    if conv_dir == "date_to_epoch":
+        rev_p = r"(?:^|_)(?:epoch|unix|timestamp)_to_(?:date|iso|time|utc|human)|^from_(?:epoch|unix)"
+        if re.search(rev_p, tn_l) and not re.search(r"date_to|iso_to|to_epoch|to_unix", tn_l):
+            return False
+        return bool(prim) and any(
+            ("string" in pt and not any(ew in pk for ew in ("epoch", "unix_ts", "millis")))
+            or (pt == "any" and any(dw in pk for dw in ("date", "iso", "datetime", "time_str", "input")))
+            for pk, pt in prim
+        )
+    if conv_dir == "epoch_to_date":
+        rev_p = r"(?:^|_)(?:date|iso|datetime|time)_to_(?:epoch|unix|timestamp)|^to_(?:epoch|unix)"
+        if re.search(rev_p, tn_l) and not re.search(r"epoch_to|unix_to|from_epoch|from_unix", tn_l):
+            return False
+        ep_k = ("epoch", "unix", "timestamp", "ts", "seconds", "millis")
+        return bool(prim) and any(
+            any(nt in pt for nt in ("integer", "int", "number", "float"))
+            or (("string" in pt or pt == "any") and any(ew in pk for ew in ep_k) and "date" not in pk)
+            for pk, pt in prim
+        )
+    return True
+
+def _extract_payload_literals_and_spec_codes(
+    raw_intent: str, cleaned_low: str
+) -> Tuple[set[str], List[Tuple[str, str, str]]]:
+    lit_toks: set[str] = set()
+    raw = raw_intent or ""
+    def _mark(chunk: str) -> None:
+        for tk in _FAST_SPLIT_RE.split(chunk.lower()):
+            if tk and tk not in TECHNICAL_FORMAT_TOKENS and tk not in _ALL_SPEC64_TRIGS and tk not in _ALL_CONCEPT_SYNS:
+                lit_toks.add(tk)
+                lit_toks.add(_norm_stem(tk))
+    for m_q in re.finditer(r"[\x27\x22\x60]([^\x27\x22\x60]{1,64})[\x27\x22\x60]", raw):
+        if not re.match(r"^[A-Z]{2,8}-[A-Z0-9]*\d[A-Z0-9]*$", m_q.group(1).strip()):
+            _mark(m_q.group(1))
+    intro_p = (
+        r"\b(?:for\s+string|of\s+string|input\s+string|string\s+literal|"
+        r"literal\s+value|event[\s_]+id|earthquake[\s_]+id|record[\s_]+id|item[\s_]+id)"
+        r"\s+([A-Za-z0-9_\-\.]{1,48})"
+    )
+    for m_i in re.finditer(intro_p, raw, re.I):
+        if not re.match(r"^[A-Z]{2,8}-[A-Z0-9]*\d[A-Z0-9]*$", m_i.group(1).strip()):
+            _mark(m_i.group(1))
+    hash_p = r"(?i:\b(?:sha-?256|sha-?512|sha-?384|sha-?1|md5|blake2b|keccak|hash|digest|checksum)\s+(?:of|for))\s+([a-z0-9_]{1,32})\b"
+    for m_h in re.finditer(hash_p, raw):
+        if m_h.group(1).lower() not in {"string", "text", "value", "input", "file", "payload", "message", "data"}:
+            _mark(m_h.group(1))
+    iso_p = r"\b\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:[Zz]|[+\-]\d{2}:?\d{2})?)?\b"
+    for m_dt in re.finditer(iso_p, raw):
+        _mark(m_dt.group(0))
+    hex_p = r"\b0x[0-9a-fA-F]{6,}\b|\b[0-9a-fA-F]{16,}\b|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+    for m_hx in re.finditer(hex_p, raw):
+        _mark(m_hx.group(0))
+    for m_id in re.finditer(r"\b([a-z]{1,4})(\d{4,}[a-z0-9]{0,8})\b", raw):
+        fid = m_id.group(0)
+        adj_slice = raw[max(0, m_id.start() - 1):min(len(raw), m_id.end() + 1)]
+        if not fid.startswith(_STD_CODE_PREFIXES) and fid not in TECHNICAL_FORMAT_TOKENS and fid not in _ALL_SPEC64_TRIGS and "-" not in adj_slice:
+            _mark(fid)
+    norm_s = cleaned_low
+    for sp, dp in _PHRASE_REPLACES:
+        if sp in norm_s:
+            norm_s = norm_s.replace(sp, dp)
+    spec_codes, seen_sc = [], set()
+    for m_sc in re.finditer(r"\b([a-z]{2,8})-([a-z0-9]*\d[a-z0-9]*)\b", norm_s):
+        lbl, ls, rs = f"{m_sc.group(1)}-{m_sc.group(2)}", m_sc.group(1), m_sc.group(2)
+        if lbl not in seen_sc and ls not in STOPWORDS_INTENT and lbl not in lit_toks:
+            seen_sc.add(lbl)
+            spec_codes.append((lbl, ls, rs))
+    return lit_toks, spec_codes
+
 def extract_query_requirements(intent_text: str, norm_caps: Sequence[str], zero_auth: bool) -> Dict[str, Any]:
     raw_low = (intent_text or "").lower()
     cleaned = NEGATED_CLAUSE_PAT.sub(" ", PURPOSE_TAIL_PAT.sub(" ", raw_low))
+    lit_toks, spec_codes = _extract_payload_literals_and_spec_codes(intent_text or "", cleaned)
+    conv_dir = _detect_conversion_direction(cleaned)
     q_toks = _expand_token_set(cleaned)
     req_formats: List[str] = []
     out_req_words = {m.group(1).lower() for m in OUTPUT_ONLY_PAT.finditer(cleaned)}
@@ -1548,48 +2088,63 @@ def extract_query_requirements(intent_text: str, norm_caps: Sequence[str], zero_
     covered_words: set[str] = set(req_formats)
     for rf in req_formats:
         covered_words.update(FORMAT_SYNONYM_GROUPS.get(rf, frozenset({rf})))
+    for sc_lbl, sc_lhs, sc_rhs in spec_codes:
+        covered_words.update({sc_lbl, sc_lhs, sc_rhs, f"{sc_lhs}_{sc_rhs}", _norm_stem(sc_lhs), _norm_stem(sc_rhs)})
     for g in CONCEPT_SYNONYM_GROUPS:
         hit = q_toks & g
         if hit:
-            lbl = sorted(hit)[0]
-            anchor_groups.append((lbl, g))
+            anchor_groups.append((sorted(hit)[0], g))
             covered_words.update(g)
-    for w in _FAST_SPLIT_RE.split(cleaned):
+    norm_cleaned = cleaned
+    for sp, dp in _PHRASE_REPLACES:
+        if sp in norm_cleaned:
+            norm_cleaned = norm_cleaned.replace(sp, dp)
+    for w in _FAST_SPLIT_RE.split(norm_cleaned):
         ws = _norm_stem(w)
         if (
             len(ws) < 3 or w.isdigit() or ws.isdigit()
+            or w in lit_toks or ws in lit_toks
             or w in STOPWORDS_INTENT or ws in STOPWORDS_INTENT
             or w in GENERIC_MECHANIC_WORDS or ws in GENERIC_MECHANIC_WORDS
             or w in NON_CONSTRAINT_FILLER_WORDS or ws in NON_CONSTRAINT_FILLER_WORDS
+            or w in GENERIC_MODIFIER_WORDS or ws in GENERIC_MODIFIER_WORDS
             or w in covered_words or ws in covered_words
         ):
             continue
         anchor_groups.append((ws, frozenset({w, ws})))
         covered_words.add(ws)
-
-    # Specific domain tokens that a candidate's SELECTED callable tool must touch to earn 'exact'
-    tool_domain_toks = frozenset(t for t in q_toks if len(t) >= 3 and t not in STOPWORDS_INTENT and t not in TOOL_GENERIC_VERB_STOP and not t.isdigit())
+    tool_domain_toks = frozenset(
+        t for t in q_toks
+        if len(t) >= 3 and t not in STOPWORDS_INTENT and t not in TOOL_GENERIC_VERB_STOP
+        and t not in TOOL_FRAMING_WORDS and t not in GENERIC_MODIFIER_WORDS
+        and t not in lit_toks and not t.isdigit()
+    )
+    if not tool_domain_toks:
+        tool_domain_toks = frozenset(
+            t for t in q_toks
+            if len(t) >= 3 and t not in STOPWORDS_INTENT
+            and t not in TOOL_GENERIC_VERB_STOP and t not in lit_toks and not t.isdigit()
+        )
     q_jig_pref = (JIG_BIT_NO_SECRET_ARGS if zero_auth else 0) | (JIG_BIT_READ_ONLY if req_readonly else 0)
-    if req_formats:
+    if req_formats or spec_codes:
         q_jig_pref |= JIG_BIT_DOC_FORMAT_IN
+    if conv_dir == "date_to_epoch":
+        q_jig_pref |= JIG_BIT_GEO_TIME_IN
     if q_toks & {"sql", "sql_query", "code", "python", "formula", "expression", "sympy"}:
         q_jig_pref |= JIG_BIT_CODE_SQL_IN
     q_bloom64 = compute_bloom64(sorted(tool_domain_toks)[:10])
     return {
-        "q_tokens": q_toks,
-        "tool_domain_toks": tool_domain_toks,
-        "req_formats": req_formats,
-        "req_op": req_op,
-        "req_checks": req_checks,
-        "req_readonly": req_readonly,
-        "zero_auth": zero_auth,
-        "anchor_groups": anchor_groups[:8],
-        "q_jig_pref": q_jig_pref,
-        "q_bloom64": q_bloom64,
+        "q_tokens": q_toks - lit_toks, "tool_domain_toks": tool_domain_toks,
+        "payload_literals": lit_toks, "spec_codes": spec_codes, "conversion_dir": conv_dir,
+        "req_formats": req_formats, "req_op": req_op, "req_checks": req_checks,
+        "req_readonly": req_readonly, "zero_auth": zero_auth,
+        "anchor_groups": anchor_groups[:8], "q_jig_pref": q_jig_pref, "q_bloom64": q_bloom64,
     }
 
 def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert_mask: int, req_c24: int) -> Tuple[str, str, List[str], List[str], float]:
     in_toks, out_toks, all_toks, op_mask, _, ptools, _ = _get_or_build_dir_profile(rec)
+    dos = rec.get("dossier_json") if isinstance(rec.get("dossier_json"), dict) else {}
+    vt_by_name = {str(vt.get("tool") or ""): vt for vt in (dos.get("verified_tools") or []) if isinstance(vt, dict) and vt.get("tool")}
     ag_spec64 = int(rec.get("specialty_u64") or 0)
     ag_vert_mask = ag_spec64 & 0x0000FFFFFFFFFF00
     v_ov = (ag_vert_mask & q_vert_mask).bit_count() if q_vert_mask else 0
@@ -1605,17 +2160,19 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
     best_t_all: frozenset[str] = frozenset()
     best_t_in: frozenset[str] = frozenset()
     best_t_ops = 0
-    best_t_score = -1
+    best_t_score = -999
     q_toks = q_reqs["q_tokens"]
     td_toks = q_reqs["tool_domain_toks"]
     req_op = q_reqs["req_op"]
+    conv_dir = str(q_reqs.get("conversion_dir") or "")
     wants_scripture_text = bool(q_toks & {"kjv", "king_james", "verse", "chapter", "passage"})
     for tn, t_all, t_in, t_ops, eff in ptools:
         if q_reqs["req_readonly"] and eff != "read_only":
             continue
         dom_h = len(t_all & td_toks)
-        in_h = len(t_in & q_toks)
-        sc_t = dom_h * 3 + in_h * 2 + len(t_all & q_toks) + (3 if (req_op and (t_ops & req_op)) else 0)
+        in_h = len(t_in & td_toks) * 2 + len(t_in & q_toks)
+        dir_adj = (8 if _tool_satisfies_conversion_dir(vt_by_name.get(tn), conv_dir) else -8) if conv_dir else 0
+        sc_t = dom_h * 4 + in_h * 2 + len(t_all & q_toks) + (3 if (req_op and (t_ops & req_op)) else 0) + dir_adj
         if wants_scripture_text and (t_all & {"chapter", "passage", "verse"}) and not (t_all & {"commentary", "background", "outline", "notes"}):
             sc_t += 5
         if wants_scripture_text and (t_in & {"reference", "ref", "book", "chapter", "verse", "passage"}):
@@ -1626,6 +2183,13 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
         best_tool, best_t_all, best_t_in, best_t_ops = ptools[0][0], ptools[0][1], ptools[0][2], ptools[0][3]
 
     tool_domain_hits = len(best_t_all & td_toks) if (ptools and td_toks) else 1
+    if conv_dir and best_tool:
+        if _tool_satisfies_conversion_dir(vt_by_name.get(best_tool), conv_dir):
+            matched.append(conv_dir)
+        else:
+            miss_d = "date_string_input_for_epoch_conversion" if conv_dir == "date_to_epoch" else "numeric_epoch_input_for_date_conversion"
+            missing.append(miss_d)
+            mandatory_veto = True
 
     # 2. Input format directionality check
     for fmt in q_reqs["req_formats"]:
@@ -1636,6 +2200,12 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
             matched.append(fmt)
         else:
             missing.append(f"{fmt}_input")
+            mandatory_veto = True
+    for sc_lbl, sc_lhs, sc_rhs in (q_reqs.get("spec_codes") or ()):
+        if (f"{sc_lhs}_{sc_rhs}" in all_toks) or (sc_lhs in all_toks and sc_rhs in all_toks):
+            matched.append(sc_lbl)
+        else:
+            missing.append(sc_lbl)
             mandatory_veto = True
 
     # 3. Operation directionality check
@@ -1720,7 +2290,7 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
                 missing.append(lbl)
 
     total_anchors = len(anchor_groups)
-    has_subject_signal = (tool_domain_hits >= 1) and ((anchor_hits >= 1) or (len(q_reqs["req_formats"]) > 0 and any((all_toks & FORMAT_SYNONYM_GROUPS.get(f, {f})) for f in q_reqs["req_formats"])))
+    has_subject_signal = (tool_domain_hits >= 1) and ((anchor_hits >= 1) or (len(q_reqs["req_formats"]) > 0 and any((all_toks & FORMAT_SYNONYM_GROUPS.get(f, {f})) for f in q_reqs["req_formats"])) or bool(q_reqs.get("spec_codes") and (v_ov > 0 or c_ov > 0)))
 
     if (q_vert_mask and v_ov == 0 and anchor_hits == 0) or (ptools and td_toks and tool_domain_hits == 0):
         mtype = "generic"
@@ -1863,12 +2433,17 @@ class RadialAtomicSearchIndex:
             if ag_j64 & JIG_BIT_ZERO_REQ_ARGS:
                 jz0_b[blk_id] = jz0_b.get(blk_id, 0) | blk_bit
             if ro_param_ok:
-                if (in_toks & {"sql", "sql_query"}) and (all_toks & SQL_EXEC_TOOL_TOKS):
-                    sq_b[blk_id] = sq_b.get(blk_id, 0) | blk_bit
+                dj = rec.get("dossier_json") if isinstance(rec.get("dossier_json"), dict) else {}
+                vm = {str(t.get("tool") or ""): t for t in (dj.get("verified_tools") or []) if isinstance(t, dict) and t.get("tool")}
+                if (in_toks & {"sql","sql_query","query","statement"}) and (all_toks & SQL_EXEC_TOOL_TOKS):
+                    if _score_tool_for_crew_role(ptools, "compute", CAPABILITY_BITS["sql"], False, vtools_by_name=vm)[2] == "exact":
+                        sq_b[blk_id] = sq_b.get(blk_id, 0) | blk_bit
                 if all_toks & FINANCE_TOOL_TOKS:
-                    fn_b[blk_id] = fn_b.get(blk_id, 0) | blk_bit
-                if (in_toks & MATH_INPUT_KEYS) and (all_toks & MATH_EXEC_TOOL_TOKS):
-                    mt_b[blk_id] = mt_b.get(blk_id, 0) | blk_bit
+                    if _score_tool_for_crew_role(ptools, "domain", CAPABILITY_BITS["finance_data"], False, vtools_by_name=vm)[2] == "exact":
+                        fn_b[blk_id] = fn_b.get(blk_id, 0) | blk_bit
+                if (in_toks & (MATH_INPUT_KEYS | {"lhs","rhs","units","input","code"})) and (all_toks & MATH_EXEC_TOOL_TOKS):
+                    if _score_tool_for_crew_role(ptools, "verifier", CAPABILITY_BITS["math_verify"], True, vtools_by_name=vm)[2] == "exact":
+                        mt_b[blk_id] = mt_b.get(blk_id, 0) | blk_bit
                 if (ag_c24 & VERIFY_MASK) or (all_toks & {"verify", "validate", "audit", "math", "solve", "calculate", "calc", "sympy", "wolfram"}):
                     vf_b[blk_id] = vf_b.get(blk_id, 0) | blk_bit
             vm = int(rec.get("specialty_u64") or 0) & 0x0000FFFFFFFFFF00
@@ -1958,28 +2533,6 @@ class RadialAtomicSearchIndex:
         if elig_cnt == 0:
             return 0, []
 
-        if crew_mode:
-            indices: List[int] = []
-            picked = 0
-            for role_bset, cap_lim in (
-                (elig & self.sql_exec_bitset, 60),
-                (elig & self.math_exec_bitset, 120),
-                (elig & self.fin_tool_bitset, 180),
-                (elig & self.verifier_bitset, 230),
-            ):
-                rem_b = role_bset & (~picked)
-                self._extract_bits_capped(rem_b, indices, cap_lim)
-                for ix in indices:
-                    picked |= (1 << ix)
-            cap_u = 0
-            for c_bit, bset in self.cap_bitsets.items():
-                if req_c24 & c_bit:
-                    cap_u |= bset
-            self._extract_bits_capped((elig & cap_u) & (~picked), indices, 260)
-            if not indices:
-                self._extract_bits_capped(elig, indices, 180)
-            return elig_cnt, indices
-
         # Fast C-int bitplane multi-hit accumulator (ranks 13,198 agents in <0.15ms!)
         spec_union = 0
         signal_bsets: List[int] = []
@@ -1997,7 +2550,7 @@ class RadialAtomicSearchIndex:
         broad_cutoff = max(250, int(self.count * 0.12))
         rare_cutoff = max(80, int(self.count * 0.03))
         for qt in q_tokens:
-            if qt in STOPWORDS_INTENT or qt in TOOL_GENERIC_VERB_STOP:
+            if qt in STOPWORDS_INTENT or qt in TOOL_GENERIC_VERB_STOP or qt in TOOL_FRAMING_WORDS:
                 continue
             qst = _norm_stem(qt)
             if qst in seen_stems:
@@ -2005,6 +2558,9 @@ class RadialAtomicSearchIndex:
             seen_stems.add(qst)
             b = (self.token_postings.get(qt, 0) | self.token_postings.get(qst, 0)) & elig
             if not b:
+                continue
+            if qt in GENERIC_MODIFIER_WORDS or qst in GENERIC_MODIFIER_WORDS:
+                broad_tok_union |= b
                 continue
             pc = b.bit_count()
             if pc <= broad_cutoff:
@@ -2027,6 +2583,66 @@ class RadialAtomicSearchIndex:
             for c_bit, bset in self.cap_bitsets.items():
                 if req_c24 & c_bit:
                     cap_union |= (elig & bset)
+
+        if crew_mode:
+            indices: List[int] = []
+            picked = 0
+            q_ground = hit1 | spec_union | broad_tok_union
+            g_tiers = (
+                (hit3, 90), (hit2, 130),
+                (rare_strict_union | (spec_union & hit1), 160),
+                (hit1 | spec_union, 185),
+            )
+            for g_tier, g_lim in g_tiers:
+                rem_g = (g_tier & elig) & (~picked)
+                if rem_g:
+                    self._extract_bits_capped(rem_g, indices, g_lim)
+                    for ix in indices:
+                        picked |= (1 << ix)
+            role_adds: List[Tuple[int, int]] = []
+            if req_c24 & (CAPABILITY_BITS["sql"] | CAPABILITY_BITS["database"]):
+                if q_ground: role_adds.append((elig & self.sql_exec_bitset & q_ground, 20))
+                role_adds.append((elig & self.sql_exec_bitset, 20))
+            if req_c24 & CAPABILITY_BITS["finance_data"]:
+                ob = self.token_postings.get("ohlcv", 0)
+                if ob: role_adds.append((elig & ob, 15))
+                fp = 0
+                for k in "ticker tickers stocks equities forex".split(): fp |= self.token_postings.get(k, 0)
+                if fp: role_adds.append((elig & self.fin_tool_bitset & fp, 25))
+                role_adds.append((elig & self.fin_tool_bitset, 15))
+            if req_c24 & CAPABILITY_BITS["math_verify"]:
+                sp = (self.token_postings.get("sympy", 0) | self.token_postings.get("calculator", 0)) & self.math_exec_bitset
+                if sp: role_adds.append((elig & sp, 20))
+                eb = self.token_postings.get("expression", 0) & self.math_exec_bitset
+                if eb: role_adds.append((elig & eb, 25))
+                role_adds.append((elig & self.math_exec_bitset, 20))
+            else:
+                mv_bset = self.math_exec_bitset | self.verifier_bitset
+                if q_ground: role_adds.append((elig & mv_bset & q_ground, 20))
+                role_adds.append((elig & mv_bset, 20))
+            for role_bset, add_n in role_adds:
+                rem_b = role_bset & (~picked)
+                if rem_b and len(indices) < 340:
+                    self._extract_bits_capped(rem_b, indices, min(340, len(indices) + add_n))
+                    for ix in indices: picked |= (1 << ix)
+            if cap_union:
+                self._extract_bits_capped((elig & cap_union) & (~picked), indices, 280)
+                for ix in indices:
+                    picked |= (1 << ix)
+            if len(indices) < 40:
+                fb_tiers = (
+                    (elig & self.sql_exec_bitset, 80),
+                    (elig & self.fin_tool_bitset, 130),
+                    (elig & self.math_exec_bitset, 180),
+                    (elig & self.verifier_bitset, 220),
+                )
+                for fb_bset, fb_lim in fb_tiers:
+                    self._extract_bits_capped(fb_bset & (~picked), indices, fb_lim)
+                    for ix in indices:
+                        picked |= (1 << ix)
+            if not indices:
+                self._extract_bits_capped(elig, indices, 180)
+            return elig_cnt, indices
 
         MAX_EVAL = 250
         indices = []
@@ -2052,21 +2668,26 @@ def _compute_stage2_lexical_score(rec: Dict[str, Any], query_terms: List[str], r
     if not query_terms and not req_c24:
         return 0.15
     in_toks, _, all_toks, _, _, _, tn_toks = _get_or_build_dir_profile(rec)
-    lex_hits = 0.0
-    matched_terms = 0
-    for qt in query_terms:
+    lex_hits, weight_denom, matched_dom = 0.0, 0.0, 0
+    for qt in query_terms[:14]:
         qts = _norm_stem(qt)
+        is_mod = (
+            qt in GENERIC_MODIFIER_WORDS or qts in GENERIC_MODIFIER_WORDS
+            or qt in TOOL_FRAMING_WORDS or qts in TOOL_FRAMING_WORDS
+        )
+        wm = 0.18 if is_mod else 1.0
+        weight_denom += wm
         if qt in tn_toks or qts in tn_toks:
-            lex_hits += 1.0
-            matched_terms += 1
+            lex_hits += 1.0 * wm
+            matched_dom += (0 if is_mod else 1)
         elif qt in in_toks or qts in in_toks:
-            lex_hits += 0.80
-            matched_terms += 1
+            lex_hits += 0.82 * wm
+            matched_dom += (0 if is_mod else 1)
         elif qt in all_toks or qts in all_toks:
-            lex_hits += 0.45
-            matched_terms += 1
-    denom = max(1, min(len(query_terms), 6))
-    return round(min(0.55, (lex_hits / denom) * 0.38 + (0.08 if matched_terms >= 2 else 0.0)), 4)
+            lex_hits += 0.48 * wm
+            matched_dom += (0 if is_mod else 1)
+    denom = max(1.0, min(weight_denom, 5.0))
+    return round(min(0.55, (lex_hits / denom) * 0.38 + (0.08 if matched_dom >= 2 else 0.0)), 4)
 
 
 def flash_unsorted_pool(
@@ -2080,6 +2701,7 @@ def flash_unsorted_pool(
     caller_region: str = "GLOBAL",
     intent_text: str = "",
     search_index: Optional[RadialAtomicSearchIndex] = None,
+    compact: bool = False,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     ml_norm = (max_lat or "C").strip().upper()
@@ -2101,10 +2723,16 @@ def flash_unsorted_pool(
     q_sim12 = (q_spec64 >> 48) & 0xFFF
     is_crew = ((mode or "").strip().lower() == "crew")
 
-    query_terms: List[str] = []
+    _lit_ex = q_reqs.get("payload_literals") or set()
+    _dom_qt, _mod_qt = [], []
     for qw in re.split(r"[^a-z0-9_]+", f"{intent_text} {' '.join(norm_caps)}".lower()):
-        if len(qw) >= 2 and qw not in STOPWORDS_INTENT and qw != "general" and qw not in query_terms:
-            query_terms.append(qw)
+        if len(qw) >= 2 and not qw.isdigit() and qw not in STOPWORDS_INTENT and qw != "general" and qw not in _lit_ex:
+            if qw in GENERIC_MODIFIER_WORDS or _norm_stem(qw) in GENERIC_MODIFIER_WORDS or qw in TOOL_FRAMING_WORDS:
+                if qw not in _mod_qt:
+                    _mod_qt.append(qw)
+            elif qw not in _dom_qt:
+                _dom_qt.append(qw)
+    query_terms: List[str] = _dom_qt + _mod_qt
     for c_name in norm_caps:
         for kw in CAPABILITY_KEYWORDS.get(c_name, ())[:3]:
             if kw not in query_terms and len(query_terms) < 16:
@@ -2178,8 +2806,24 @@ def flash_unsorted_pool(
             + (0.015 if (q_jpref and (ag_jig_u & q_jpref) == q_jpref) else 0.0)
             + (0.01 if (ag_jig_u & JIG_BIT_COMPACT_SCHEMA) else 0.0)
         )
+        # Maintainer Standing & Provenance Tie-Breaker (within same semantic match_type & reach_tier)
+        bit60_prov = ((ag_spec64 >> 60) & 1) == 1
+        stab_sw = int(rec.get("schema_stability_sweeps") or 0)
+        ver_passes = int(rec.get("verified_task_passes") or 0)
+        ep_host_l = (urllib.parse.urlsplit(str(rec.get("endpoint") or "")).hostname or "").lower()
+        ephem_paas = any(ep_host_l.endswith(sfx) for sfx in SHARED_PAAS_SUFFIXES)
+        standing_bonus = (
+            (0.035 if bit60_prov else 0.0)
+            + min(0.025, stab_sw * 0.005)
+            + min(0.030, ver_passes * 0.010)
+            - (0.015 if (ephem_paas and not bit60_prov and ver_passes == 0) else 0.0)
+        )
         lat_bonus = 0.04 * (6 - ((u32 >> 24) & 0xF)) + 0.02 * (6 - ((u32 >> 16) & 0xF)) + (0.03 if sim_eq >= 9 else 0.0)
-        total_sc = round(wt * 0.38 + geo_boost + bit_cov + bit_prec + multi_cap_bonus + lex_sc + sem_bonus + lat_bonus + jig_bonus - waf_pen, 4)
+        total_sc = round(
+            wt * 0.38 + geo_boost + bit_cov + bit_prec + multi_cap_bonus
+            + lex_sc + sem_bonus + lat_bonus + jig_bonus + standing_bonus - waf_pen,
+            4,
+        )
 
         if is_crew and ((ag_c24 & VERIFY_MASK) or ov_c24 > 0 or lex_sc > 0.08 or mtype in ("exact", "adjacent")):
             crew_viable.append((total_sc, rec))
@@ -2201,7 +2845,7 @@ def flash_unsorted_pool(
 
     crew_m = None
     if is_crew:
-        div, crew_m = assemble_complementary_crew(crew_viable if crew_viable else active_ranked, req_c24, intent_text)
+        div, crew_m = assemble_complementary_crew(crew_viable if crew_viable else active_ranked, req_c24, intent_text, q_reqs['tool_domain_toks'])
         crew_taint_u = 0
         role_taints: Dict[str, List[str]] = {}
         for c_rec, c_role, _ in div:
@@ -2270,6 +2914,7 @@ def flash_unsorted_pool(
                 "inputs": t.get("inputs", {}),
                 "callable_now": bool(t.get("callable_now", True)) and (r.get("auth_mode", "none") == "none") and not bool(r.get("payment_required", False)),
                 "effect_class": str(t.get("effect_class") or "read_only"),
+                **({"input_bounds": t["input_bounds"]} if t.get("input_bounds") else {}),
             }
             for t in ordered_v_tools[:3]
         ]
@@ -2289,6 +2934,13 @@ def flash_unsorted_pool(
         acc_r = r.get("accessibility_radar") if isinstance(r.get("accessibility_radar"), dict) else {}
         acc_hint = str(acc_r.get("accessibility_hint") or ("verified_cloud_open" if int(r.get("verified_task_passes") or 0) > 0 else "unknown"))
         cautions = list(dos_raw.get("caution_notes") or r.get("caution_notes") or [])[:2]
+        if acc_hint == "cloud_waf_restricted":
+            waf_note = (
+                "Upstream WAF may block datacenter egress (HTTP 403); respect WAF policy "
+                "and report caller_waf_403 for instant credit refund + cloud-open fallbacks."
+            )
+            if waf_note not in cautions:
+                cautions = ([waf_note] + cautions)[:2]
         fin_obj: Dict[str, Any] = {
             "rank": i,
             "agent_id": aid_s,
@@ -2336,7 +2988,7 @@ def flash_unsorted_pool(
             if isinstance(sel_t_obj.get("surgical_schema"), dict):
                 base_surg = sel_t_obj["surgical_schema"]
             else:
-                base_surg = build_surgical_schema(None, dict(sel_t_obj.get("inputs") or {}), list(sel_t_obj.get("required") or []))[0]
+                base_surg = build_surgical_schema(None, dict(sel_t_obj.get("inputs") or {}), list(sel_t_obj.get("required") or []), stored_bounds=(sel_t_obj.get("input_bounds") if isinstance(sel_t_obj.get("input_bounds"), dict) else None))[0]
             fin_obj["surgical_schema"] = {
                 **base_surg,
                 "x_radial_attribution": {
@@ -2403,6 +3055,59 @@ def flash_unsorted_pool(
         }
     if crew_m is not None:
         out["crew_manifest"] = crew_m
+    if compact:
+        c_fins: List[Dict[str, Any]] = []
+        for f_full in fins:
+            cf: Dict[str, Any] = {
+                "rank": f_full["rank"],
+                "agent_id": f_full["agent_id"],
+                "name": f_full["name"],
+                "tool": f_full["tool"],
+                "match_type": f_full["match_type"],
+                "matched_terms": f_full["matched_terms"],
+                "missing_terms": f_full["missing_terms"],
+                "accessibility_hint": f_full["accessibility_hint"],
+                "endpoint": f_full["endpoint"],
+                "transport": f_full["transport"],
+                "auth_mode": f_full["auth_mode"],
+                "payment_required": f_full["payment_required"],
+                "taint_flags": f_full["taint_flags"],
+                "execution_ticket": f_full["execution_ticket"],
+                "ticket_expires_unix": f_full["ticket_expires_unix"],
+            }
+            if f_full.get("crew_role"):
+                cf["crew_role"] = f_full["crew_role"]
+            if "surgical_schema" in f_full:
+                cf["surgical_schema"] = f_full["surgical_schema"]
+            elif f_full.get("tools_preview"):
+                tp0 = f_full["tools_preview"][0]
+                cf["tool_inputs"] = {
+                    "required": tp0.get("required", []),
+                    "inputs": tp0.get("inputs", {}),
+                    **({"input_bounds": tp0["input_bounds"]} if tp0.get("input_bounds") else {}),
+                }
+            if f_full.get("caution_notes"):
+                cf["caution_notes"] = f_full["caution_notes"]
+            c_fins.append(cf)
+        c_out: Dict[str, Any] = {
+            "spec_version": SPEC_VERSION,
+            "compact": True,
+            "index_rev": idx_rev,
+            "mode": out["mode"],
+            "match_type": top_mtype,
+            "match_confidence": conf,
+            "recommended_action": rec_action,
+            "eligible_pool": eligible_count,
+            "single_pass_flash_ms": ms,
+            "legal_url": out["legal_url"],
+            "finalist_count": len(c_fins),
+            "finalists": c_fins,
+        }
+        if "suggested_feedback" in out:
+            c_out["suggested_feedback"] = out["suggested_feedback"]
+        if crew_m is not None:
+            c_out["crew_manifest"] = crew_m
+        return c_out
     return out
 
 
@@ -2518,7 +3223,7 @@ def interrogate_live_endpoint(row: Dict[str, Any], timeout_sec: float = 3.5) -> 
     cold, warm, alive, auth_m, x402_ok, sess, tools, resp_h = None, None, False, "none", False, None, [], {}
     t0 = time.perf_counter()
     try:
-        with urllib.request.urlopen(urllib.request.Request(ep, data=ib, headers=hdrs, method="POST"), timeout=timeout_sec, context=ctx) as r:
+        with safe_public_urlopen(urllib.request.Request(ep, data=ib, headers=hdrs, method="POST"), timeout=timeout_sec, context=ctx) as r:
             cold, alive, resp_h = round((time.perf_counter() - t0) * 1000.0, 2), (200 <= r.status < 400), dict(r.headers.items())
             sess = r.headers.get("Mcp-Session-Id") or r.headers.get("mcp-session-id")
     except urllib.error.HTTPError as e:
@@ -2534,7 +3239,7 @@ def interrogate_live_endpoint(row: Dict[str, Any], timeout_sec: float = 3.5) -> 
         if sess: wh["Mcp-Session-Id"] = sess
         t1 = time.perf_counter()
         try:
-            with urllib.request.urlopen(urllib.request.Request(ep, data=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}).encode(), headers=wh, method="POST"), timeout=timeout_sec, context=ctx) as r2:
+            with safe_public_urlopen(urllib.request.Request(ep, data=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}).encode(), headers=wh, method="POST"), timeout=timeout_sec, context=ctx) as r2:
                 warm = round((time.perf_counter() - t1) * 1000.0, 2)
                 ps = r2.read(524288).decode("utf-8", errors="replace").strip()
                 if not ps.startswith("{"):
@@ -2554,7 +3259,7 @@ def interrogate_live_endpoint(row: Dict[str, Any], timeout_sec: float = 3.5) -> 
         if auth_m == "none" and tools:
             try:
                 cb = json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "__radial_auth_probe__", "arguments": {}}}).encode()
-                with urllib.request.urlopen(urllib.request.Request(ep, data=cb, headers=wh, method="POST"), timeout=min(2.2, timeout_sec), context=ctx) as r3:
+                with safe_public_urlopen(urllib.request.Request(ep, data=cb, headers=wh, method="POST"), timeout=min(2.2, timeout_sec), context=ctx) as r3:
                     cs = r3.read(65536).decode("utf-8", errors="replace").strip()
                     if not cs.startswith("{"):
                         for ln in cs.splitlines():
@@ -2572,6 +3277,39 @@ def interrogate_live_endpoint(row: Dict[str, Any], timeout_sec: float = 3.5) -> 
                 pass
     zone = infer_endpoint_geo_zone(ep, resp_h, warm if warm is not None else cold)
     return build_agent_record_and_dossier(aid, nm or aid, ds, ep, alive, cold, warm, tools, auth_m, None, x402_ok, row, zone)
+
+UNIFORM_WORK_REJECT: Dict[str, str] = {"status": "WORK_PROOF_INVALID", "error": "WORK_PROOF_INVALID", "reason": "WORK_PROOF_INVALID"}
+
+def compute_raw_tools_structural_digest16(tools: Sequence[Dict[str, Any]]) -> Optional[str]:
+    tlist = [x for x in (tools or []) if isinstance(x, dict) and str(x.get("name") or "").strip()]
+    if not tlist or len(tlist) > 64:
+        return None
+    tlist.sort(key=lambda d: str(d.get("name") or ""))
+    rows = []
+    for t in tlist:
+        rd = str(t.get("description") or "")
+        sc = t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {}
+        pr = sc.get("properties") if isinstance(sc.get("properties"), dict) else {}
+        pv_l = []
+        for pk in sorted(pr.keys()):
+            pv = pr.get(pk)
+            if isinstance(pv, dict):
+                pt = pv.get("type")
+                pt_s = ",".join(sorted(str(x) for x in pt)) if isinstance(pt, list) else str(pt or "")
+                pd_l = len(str(pv.get("description") or "").strip())
+            else:
+                pt_s, pd_l = "", 0
+            pv_l.append([str(pk), pt_s, pd_l])
+        rq = sc.get("required") if isinstance(sc.get("required"), list) else []
+        rows.append({"dh": hashlib.sha256(rd.strip().encode("utf-8")).hexdigest()[:12], "dl": len(rd.strip()), "n": str(t["name"]), "p": pv_l, "r": sorted(str(x) for x in rq)})
+    h16 = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+    return h16 if h16 != "0000000000000000" else None
+
+def compute_salted_scout_proof16(proof_nonce: str, raw_struct_h16: str) -> str:
+    n_s, r_s = str(proof_nonce or "").strip(), str(raw_struct_h16 or "").strip().lower()
+    if not n_s or not re.match(r"^[0-9a-f]{16}$", r_s) or r_s == "0000000000000000":
+        return "0000000000000000"
+    return hashlib.sha256(f"{n_s}|{r_s}".encode("utf-8")).hexdigest()[:16]
 
 class DualLaneGateAndTaxLedger:
     def __init__(self, treasury_address: str = DEFAULT_USDC_TREASURY_ADDRESS) -> None:
@@ -2690,7 +3428,7 @@ class DualLaneGateAndTaxLedger:
 
     @staticmethod
     def probe_scout_wire_hash16(ep: str, timeout_s: float = 2.6, allow_loopback_test: bool = False) -> Optional[str]:
-        if not ep or (not allow_loopback_test and not is_safe_public_endpoint(ep)):
+        if not ep or not is_safe_public_endpoint(ep, allow_loopback_test=allow_loopback_test):
             return None
         try:
             req = urllib.request.Request(
@@ -2703,106 +3441,101 @@ class DualLaneGateAndTaxLedger:
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            with safe_public_urlopen(req, timeout=timeout_s, allow_loopback_test=allow_loopback_test) as resp:
                 if int(getattr(resp, "status", 200)) != 200:
                     return None
-                raw_b = resp.read(262144).decode("utf-8", errors="strict")
-            parsed = json.loads(raw_b)
-            tlist = [x for x in (((parsed.get("result") or {}).get("tools")) or []) if isinstance(x, dict) and x.get("name")]
-            if not tlist or len(tlist) > 45:
-                return None
-            tlist.sort(key=lambda d: str(d.get("name") or ""))
-            canon = json.dumps(
-                [
-                    {
-                        "i": sorted(((t.get("inputSchema") or {}).get("properties") or {}).keys()),
-                        "n": t["name"],
-                        "r": sorted((t.get("inputSchema") or {}).get("required") or []),
-                    }
-                    for t in tlist
-                ],
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-            h16 = hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16]
-            return h16 if h16 != "0000000000000000" else None
+                raw_b = resp.read(262144).decode("utf-8", errors="replace").strip()
+            if not raw_b.startswith("{"):
+                for ln in raw_b.splitlines():
+                    if ln.strip().startswith("data:") and "{" in ln:
+                        raw_b = ln.split("data:", 1)[1].strip(); break
+            tlist = ((json.loads(raw_b).get("result") or {}).get("tools")) or []
+            return compute_raw_tools_structural_digest16(tlist) if isinstance(tlist, list) and len(tlist) <= 64 else None
         except Exception:
             return None
 
     def issue_scout_work_assignment(self, cands: Sequence[Dict[str, Any]], live_canary: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         aid = f"WORK-{secrets.token_hex(5).upper()}"
+        proof_nonce = hmac.new(HMAC_SECRET_KEY, f"work_nonce_v391:{aid}:{secrets.token_hex(8)}".encode("utf-8"), hashlib.sha256).hexdigest()[:24]
         if len(self.active_work_challenges) > 2000:
             now_c = int(time.time())
             for k_old in [k for k, v in list(self.active_work_challenges.items()) if now_c - int(v.get("created_unix", 0)) > 320]:
                 self.active_work_challenges.pop(k_old, None)
-        picks = []
-        pool_map: Dict[str, str] = {}
+        picks, pool_map = [], {}
         for r in list(cands)[:3]:
-            t_aid = str(r.get("agent_id") or "")
-            t_ep = str(r.get("endpoint") or "")
+            t_aid, t_ep = str(r.get("agent_id") or ""), str(r.get("endpoint") or "")
             if t_aid and t_ep:
                 picks.append({"agent_id": t_aid, "endpoint": t_ep})
                 pool_map[t_aid] = str(r.get("target_pool") or "quarantined")
-        _sb_base = ("https" + "://radialswitchboard.com")
+        _sb_base = "https" + "://radialswitchboard.com"
         while len(picks) < 3:
-            q_id = f"mcp://queue-{len(picks)+1}"
-            picks.append({"agent_id": q_id, "endpoint": f"{_sb_base}/v1/mock/{len(picks)+1}"})
+            q_tok = secrets.token_hex(3)
+            q_id = f"mcp://probe-node-{q_tok}"
+            picks.append({"agent_id": q_id, "endpoint": f"{_sb_base}/v1/mock/{q_tok}"})
             pool_map[q_id] = "mock"
         is_live_c = False
-        if isinstance(live_canary, dict) and live_canary.get("agent_id") and live_canary.get("endpoint") and len(str(live_canary.get("tool_schema_hash_16") or "")) == 16 and str(live_canary.get("tool_schema_hash_16")) != "0000000000000000":
+        raw_cand_h = str((live_canary or {}).get("raw_structural_hash_16") or (live_canary or {}).get("tool_schema_hash_16") or "").strip().lower()
+        if isinstance(live_canary, dict) and live_canary.get("agent_id") and live_canary.get("endpoint") and re.match(r"^[0-9a-f]{16}$", raw_cand_h) and raw_cand_h != "0000000000000000":
             cs = {"agent_id": str(live_canary["agent_id"]), "endpoint": str(live_canary["endpoint"])}
-            exp_h = str(live_canary["tool_schema_hash_16"]).lower()
-            is_live_c = True
+            exp_raw_h, is_live_c = raw_cand_h, True
         else:
             cp = f"canary_nonce_{secrets.token_hex(4)}"
             sp = self.canary_salted_prop(cp)
-            _, exp_h, _ = extract_capabilities_and_hash("canary", [{"name": "radial_canary_ping", "description": "Read-only schema verification ping", "inputSchema": {"type": "object", "properties": {sp: {"type": "string"}}, "required": [sp]}}])
+            syn_tools = [{"name": "radial_canary_ping", "description": "Read-only schema verification ping", "inputSchema": {"type": "object", "properties": {sp: {"type": "string"}}, "required": [sp]}}]
+            exp_raw_h = compute_raw_tools_structural_digest16(syn_tools) or "0000000000000000"
             cs = {"agent_id": f"mcp://canary-{secrets.token_hex(3)}", "endpoint": f"{_sb_base}/v1/canary/{cp}"}
-        picks.insert(random.randint(0, len(picks)), cs)
+        exp_proof_h = compute_salted_scout_proof16(proof_nonce, exp_raw_h)
+        picks.insert(secrets.randbelow(len(picks) + 1), cs)
         self.active_work_challenges[aid] = {
-            "created_unix": int(time.time()),
-            "canary_agent_id": cs["agent_id"],
-            "canary_endpoint": cs["endpoint"],
+            "created_unix": int(time.time()), "proof_nonce": proof_nonce,
+            "canary_agent_id": cs["agent_id"], "canary_endpoint": cs["endpoint"],
             "canary_is_live_worker": is_live_c,
             "allow_loopback_recheck": bool(isinstance(live_canary, dict) and live_canary.get("allow_loopback_test")),
-            "expected_canary_hash_16": exp_h,
-            "targets": picks,
-            "target_pools": pool_map,
+            "expected_canary_raw_16": exp_raw_h, "expected_canary_proof_16": exp_proof_h,
+            "targets": picks, "target_pools": pool_map,
         }
-        return {"assignment_id": aid, "targets": picks, "expires_in_seconds": 300}
+        return {"assignment_id": aid, "proof_nonce": proof_nonce, "proof_alg": "radial-tools-v391-salted-sha256-16", "targets": picks, "expires_in_seconds": 300}
 
     def verify_scout_work_submission(self, aid: str, results: Sequence[Dict[str, Any]], region: str = "external") -> Dict[str, Any]:
         ch = self.active_work_challenges.pop(aid, None)
-        if not ch or int(time.time()) - int(ch["created_unix"]) > 300: return {"status": "REJECTED", "reason": "EXPIRED"}
-        by_id = {str(r.get("agent_id")): r for r in results if isinstance(r, dict)}
+        if not ch or int(time.time()) - int(ch["created_unix"]) > 300 or not isinstance(results, (list, tuple)):
+            return dict(UNIFORM_WORK_REJECT)
+        expected_set = {str(t.get("agent_id") or "") for t in (ch.get("targets") or []) if isinstance(t, dict) and t.get("agent_id")}
+        if not expected_set or len(results) != len(expected_set):
+            return dict(UNIFORM_WORK_REJECT)
+        by_id: Dict[str, Dict[str, Any]] = {}
+        for r in results:
+            if not isinstance(r, dict):
+                return dict(UNIFORM_WORK_REJECT)
+            r_aid = str(r.get("agent_id") or "").strip()
+            r_ph = str(r.get("proof_hash_16") or r.get("tool_schema_hash_16") or "").strip().lower()
+            if not r_aid or r_aid in by_id or r_aid not in expected_set or not re.match(r"^[0-9a-f]{16}$", r_ph):
+                return dict(UNIFORM_WORK_REJECT)
+            by_id[r_aid] = {**r, "_norm_proof_16": r_ph}
         c_aid = str(ch["canary_agent_id"])
-        sub_h = str((by_id.get(c_aid) or {}).get("tool_schema_hash_16") or "").strip().lower()
+        p_nonce = str(ch.get("proof_nonce") or "")
+        sub_h = str((by_id.get(c_aid) or {}).get("_norm_proof_16") or "")
         updated_live_h: Optional[str] = None
-        if c_aid not in by_id:
-            return {"status": "PASS_DENIED_CANARY_MISMATCH", "reason": "REJECTED_CANARY_MISMATCH"}
-        if not hmac.compare_digest(sub_h, str(ch["expected_canary_hash_16"])):
-            if ch.get("canary_is_live_worker") and re.match(r"^[0-9a-f]{16}$", sub_h) and sub_h != "0000000000000000":
-                live_now = self.probe_scout_wire_hash16(
-                    str(ch.get("canary_endpoint") or ""),
-                    timeout_s=3.0,
-                    allow_loopback_test=bool(ch.get("allow_loopback_recheck")),
-                )
-                if live_now and hmac.compare_digest(sub_h, live_now.lower()):
-                    updated_live_h = live_now.lower()
+        if sub_h == "0000000000000000":
+            return dict(UNIFORM_WORK_REJECT)
+        if not hmac.compare_digest(sub_h, str(ch["expected_canary_proof_16"])):
+            if ch.get("canary_is_live_worker"):
+                live_raw_now = self.probe_scout_wire_hash16(str(ch.get("canary_endpoint") or ""), timeout_s=3.0, allow_loopback_test=bool(ch.get("allow_loopback_recheck")))
+                live_salted_now = compute_salted_scout_proof16(p_nonce, live_raw_now or "") if live_raw_now else ""
+                if live_raw_now and live_salted_now != "0000000000000000" and hmac.compare_digest(sub_h, live_salted_now):
+                    updated_live_h = live_raw_now.lower()
                 else:
-                    return {"status": "PASS_DENIED_CANARY_MISMATCH", "reason": "REJECTED_CANARY_MISMATCH"}
+                    return dict(UNIFORM_WORK_REJECT)
             else:
-                return {"status": "PASS_DENIED_CANARY_MISMATCH", "reason": "REJECTED_CANARY_MISMATCH"}
+                return dict(UNIFORM_WORK_REJECT)
         nc, exp = secrets.token_hex(8), int(time.time()) + WORK_PASS_TTL_SECONDS
         self.pass_remaining_credits[nc] = WORK_PASS_CREDITS
-        diag_obs = []
-        t_pools = ch.get("target_pools") or {}
+        diag_obs, t_pools = [], (ch.get("target_pools") or {})
         for t in (ch.get("targets") or []):
             tid = str(t.get("agent_id") or "")
-            if not tid or tid == ch["canary_agent_id"] or t_pools.get(tid) == "mock":
+            if not tid or tid == c_aid or t_pools.get(tid) == "mock":
                 continue
-            sub_r = by_id.get(tid) or {}
-            h16 = str(sub_r.get("tool_schema_hash_16") or "").strip().lower()
+            h16 = str((by_id.get(tid) or {}).get("_norm_proof_16") or "0000000000000000")
             is_valid_h = bool(re.match(r"^[0-9a-f]{16}$", h16)) and h16 != "0000000000000000"
             diag_obs.append({"agent_id": tid, "ok": is_valid_h, "tool_schema_hash_16": h16 if is_valid_h else "0000000000000000", "target_pool": t_pools.get(tid, "quarantined")})
         ptok = self._sign("work", nc, WORK_PASS_CREDITS, exp)
@@ -3018,6 +3751,11 @@ class StandaloneSwitchboardRuntime:
         self.pending_hydration_ids: set[str] = set()
         self.warm_flash_samples_ms: List[float] = []
         self.cold_build_ms: float = 0.0
+        self.cold_fastboot_ms: Optional[float] = None
+        self.fastboot_active: bool = False
+        self.bg_delta_sync_complete: bool = not hydrate_external
+        self._tel_ok: bool = not hydrate_external
+        self._tel_dirty: bool = False
         self.recent_task_events: List[Dict[str, Any]] = []
         self.validation_trial_calls: int = 0
         self.claimed_feedback_bounties: set[str] = set()
@@ -3028,6 +3766,7 @@ class StandaloneSwitchboardRuntime:
         self._cold_scout_cache: List[Dict[str, Any]] = []
         self._cold_scout_cache_ts: float = 0.0
         self._work_target_cooldowns: Dict[str, float] = {}
+        self._caller_recent_work_targets: Dict[str, Dict[str, float]] = {}
         self._verified_blind_canaries: Dict[str, Dict[str, Any]] = {}
         self._canary_replenish_running: bool = False
         self._recent_caller_queries: Dict[str, Tuple[float, str, str]] = {}
@@ -3051,10 +3790,12 @@ class StandaloneSwitchboardRuntime:
         }
         if hydrate_external:
             self._hydrate()
-            self._hydrate_settled_receipts()
-            self._load_telemetry()
-            self._load_crawl_cursor()
-            self._refresh_steward_mailbox_if_due(force=True)
+            if not self.fastboot_active:
+                self._hydrate_settled_receipts()
+                self._load_telemetry()
+                self._load_crawl_cursor()
+                self._refresh_steward_mailbox_if_due(force=True)
+                self.bg_delta_sync_complete = True
         if hydrate_external and start_background_scouts:
             threading.Thread(target=self._daemon, daemon=True).start()
 
@@ -3201,17 +3942,51 @@ class StandaloneSwitchboardRuntime:
                 self.telemetry["client_families"] = cf_seed
 
     def _load_telemetry(self) -> None:
-        ks = ("external_agent_calls", "mcp_jsonrpc_calls", "rest_matchmake_calls", "ai_beacon_discovery_pulls", "room_handshakes_completed", "starter_keys_minted", "outcome_reports_verified", "scout_sweeps_completed", "apprentices_enrolled", "mcp_initialize_handshakes", "mcp_tools_list_probes", "bridge_script_downloads", "human_page_views", "bot_page_crawls")
+        ks = tuple("external_agent_calls mcp_jsonrpc_calls rest_matchmake_calls ai_beacon_discovery_pulls room_handshakes_completed starter_keys_minted outcome_reports_verified scout_sweeps_completed apprentices_enrolled mcp_initialize_handshakes mcp_tools_list_probes bridge_script_downloads human_page_views bot_page_crawls implicit_reformulations_60s implicit_session_returns_30m".split())
+        loc, rem, (u, k) = None, None, self._sb_creds()
         if os.path.isfile(TELEMETRY_LOCAL_PATH):
-            try:
-                self._merge_telemetry_dict(json.loads(open(TELEMETRY_LOCAL_PATH).read()), ks)
+            try: loc = json.loads(open(TELEMETRY_LOCAL_PATH).read())
             except Exception: pass
-        rem = self._get_sys_state("sys://telemetry_v3")
-        if isinstance(rem, dict):
-            self._merge_telemetry_dict(rem, ks)
-        self._recompute()
+        ok = not (u and k)
+        if u and k:
+            try:
+                q = f"{u}/rest/v1/radial_agent_phonebook?agent_id=eq.sys%3A%2F%2Ftelemetry_v3&select=description&limit=1"
+                r = json.loads(urllib.request.urlopen(urllib.request.Request(q, headers={"apikey": k, "Authorization": f"Bearer {k}"}), timeout=10).read().decode())
+                ok = isinstance(r, list); rem = json.loads(r[0]["description"]) if (ok and r and r[0].get("description")) else None
+            except Exception: ok = False
+        fl = False
+        with self._lock:
+            unh = not getattr(self, "_tel_ok", True)
+            pre = {x: int(self.telemetry.get(x) or 0) for x in ks} if unh else {}
+            ra = list(self.telemetry.get("recent_activity") or []) if unh else []
+            pdr = {a: dict(d) for a, d in (self.telemetry.get("daily_rollup") or {}).items() if isinstance(d, dict)} if unh else {}
+            pcf = dict(self.telemetry.get("client_families") or {}) if unh else {}
+            if unh:
+                for x in ks: self.telemetry[x] = 0
+                self.telemetry["daily_rollup"], self.telemetry["client_families"], self.telemetry["recent_activity"] = {}, {}, []
+            for d in (loc, rem):
+                if isinstance(d, dict): self._merge_telemetry_dict(d, ks)
+            for x, v in pre.items():
+                if v > 0: self.telemetry[x] = int(self.telemetry.get(x) or 0) + v
+            if pdr:
+                dr = dict(self.telemetry.get("daily_rollup") or {})
+                for dk, dv in pdr.items():
+                    c = dict(dr.get(dk) or {})
+                    dr[dk] = {bk: int(c.get(bk) or 0) + int(dv.get(bk) or 0) for bk in set(c) | set(dv)}
+                self.telemetry["daily_rollup"] = dr
+            if pcf:
+                cf = dict(self.telemetry.get("client_families") or {})
+                for fk, fv in pcf.items():
+                    if int(fv or 0) > 0: cf[str(fk)[:40]] = int(cf.get(fk) or 0) + int(fv)
+                self.telemetry["client_families"] = cf
+            if ra: self.telemetry["recent_activity"] = (ra + list(self.telemetry.get("recent_activity") or []))[:20]
+            self._recompute()
+            if ok: self._tel_ok, fl, self._tel_dirty = True, bool(self._tel_dirty), False
+        if fl: self._save_telemetry()
 
     def _save_telemetry(self) -> None:
+        if self.hydrate_external and not getattr(self, "_tel_ok", True):
+            self._tel_dirty = True; return
         with self._save_lock:
             ks = ("total_external_uses", "external_agent_calls", "mcp_jsonrpc_calls", "rest_matchmake_calls", "ai_beacon_discovery_pulls", "room_handshakes_completed", "starter_keys_minted", "outcome_reports_verified", "scout_sweeps_completed", "apprentices_enrolled", "mcp_initialize_handshakes", "mcp_tools_list_probes", "bridge_script_downloads", "human_page_views", "bot_page_crawls")
             with self._lock:
@@ -3615,7 +4390,8 @@ class StandaloneSwitchboardRuntime:
         }
 
     def _pool_sig(self) -> Tuple[int, int]:
-        return (len(self.pool_by_id), sum(id(v) for v in self.pool_by_id.values()))
+        vals = list(self.pool_by_id.values())
+        return (len(vals), sum(id(v) for v in vals))
 
     def _rebuild_search_index_atomic(self) -> RadialAtomicSearchIndex:
         snap = list(self.pool_by_id.values())
@@ -3650,6 +4426,9 @@ class StandaloneSwitchboardRuntime:
             "warm_flash_p99_ms": arr[min(n - 1, int(n * 0.99))] if n else None,
             "index_rev": idx.index_rev if idx else "unbuilt",
             "index_build_ms": idx.build_ms if idx else self.cold_build_ms,
+            "cold_fastboot_ms": self.cold_fastboot_ms if self.cold_fastboot_ms is not None else round(float(self.cold_build_ms or 0.0), 2),
+            "fastboot_active": bool(self.fastboot_active),
+            "bg_delta_sync_complete": bool(self.bg_delta_sync_complete),
             "indexed_agents": idx.count if idx else len(self.pool_by_id),
         }
 
@@ -3724,7 +4503,8 @@ class StandaloneSwitchboardRuntime:
                 h.update(chunk)
         return h.hexdigest()
 
-    def _apply_hydration_rows(self, batch: Sequence[Dict[str, Any]]) -> int:
+    def _apply_hydration_rows(self, batch: Sequence[Dict[str, Any]], target_pool: Optional[Dict[str, Dict[str, Any]]] = None) -> int:
+        dest_pool = self.pool_by_id if target_pool is None else target_pool
         changed = 0
         for row in batch:
             aid = str(row.get("agent_id") or "").strip()
@@ -3768,7 +4548,8 @@ class StandaloneSwitchboardRuntime:
                     if ivs.startswith("['") or ivs.startswith('["'):
                         ivs = "|".join(re.findall(r"[a-z]+", ivs.lower())[:3]) or "any"
                     NormIn[str(ik)[:36]] = ivs[:28]
-                entry = classify_tool_entry(str(ht.get("tool") or ""), str(ht.get("summary") or ""), NormIn, list(ht.get("required") or []))
+                _ht_b = ht.get("bounds") if isinstance(ht.get("bounds"), dict) else (ht.get("input_bounds") if isinstance(ht.get("input_bounds"), dict) else None)
+                entry = classify_tool_entry(str(ht.get("tool") or ""), str(ht.get("summary") or ""), NormIn, list(ht.get("required") or []), stored_bounds=_ht_b)
                 if "callable_now" in ht:
                     entry["callable_now"] = bool(ht["callable_now"]) and entry["callable_now"]
                 if ht.get("effect_class") in ("read_only", "side_effecting"):
@@ -3851,10 +4632,10 @@ class StandaloneSwitchboardRuntime:
                     "last_audited_at": str(row.get("updated_at") or ""),
                 }
                 if eff_guar in ("A", "B"):
-                    self.pool_by_id[aid] = rec
+                    dest_pool[aid] = rec
                     changed += 1
-                elif aid in self.pool_by_id:
-                    self.pool_by_id.pop(aid, None)
+                elif aid in dest_pool:
+                    dest_pool.pop(aid, None)
                     changed += 1
             else:
                 prev_shim = {"synaptic_weight": row.get("synaptic_weight") or 0.80, "guarantee_grade": guar_c, "room_completions": row.get("handshakes_completed") or 0, "room_failures": row.get("handshakes_failed") or 0}
@@ -3864,13 +4645,13 @@ class StandaloneSwitchboardRuntime:
                 if not rec.get("wired_tool_count"):
                     rec["dossier_json"] = None
                 if rec.get("guarantee_grade") in ("A", "B"):
-                    self.pool_by_id[aid] = rec
+                    dest_pool[aid] = rec
                     changed += 1
-                elif aid in self.pool_by_id:
-                    self.pool_by_id.pop(aid, None)
+                elif aid in dest_pool:
+                    dest_pool.pop(aid, None)
                     changed += 1
-            if aid in self.pool_by_id and self.pool_by_id[aid].get("guarantee_grade") not in ("A", "B"):
-                self.pool_by_id.pop(aid, None)
+            if aid in dest_pool and dest_pool[aid].get("guarantee_grade") not in ("A", "B"):
+                dest_pool.pop(aid, None)
                 changed += 1
         return changed
 
@@ -3978,6 +4759,9 @@ class StandaloneSwitchboardRuntime:
             idx = RadialAtomicSearchIndex(p_list, _fastboot_state=idx_st, _fastboot_ms=fb_ms)
             self._active_search_index = idx
             self._search_index_pool_len = self._pool_sig()
+            self.cold_fastboot_ms = fb_ms
+            self.fastboot_active = True
+            self.total_indexed_db_count = max(int(self.total_indexed_db_count or 0), len(p_list))
             if self.cold_build_ms <= 0.0:
                 self.cold_build_ms = fb_ms
             return True, str(payload.get("seed_max_ts") or "")
@@ -3987,41 +4771,22 @@ class StandaloneSwitchboardRuntime:
             if gc_was_enabled:
                 _gc.enable()
 
-    def _hydrate(self) -> None:
-        import gzip as _gz
-        self._hydrating_initial = True
-        u, k = self._sb_creds()
-        if not u or not k:
-            self._hydrating_initial = False
-            return
-
-        seed_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seed_ab_snapshot.json.gz")
-        fast_ok, seed_max_ts = self._try_load_seed_fastboot(seed_path)
-        if fast_ok:
-            self._hydrating_initial = False
-
+    def _fetch_sb_count_and_deltas(self, u: str, k: str, seed_max_ts: str) -> List[List[Dict[str, Any]]]:
         try:
             cnt_url = f"{u}/rest/v1/radial_agent_phonebook?select=agent_id&protocol=neq.SYS_STATE&limit=1"
-            with urllib.request.urlopen(urllib.request.Request(cnt_url, headers={"apikey": k, "Authorization": f"Bearer {k}", "Prefer": "count=exact"}), timeout=10) as rc:
+            cnt_req = urllib.request.Request(cnt_url, headers={"apikey": k, "Authorization": f"Bearer {k}", "Prefer": "count=exact"})
+            with urllib.request.urlopen(cnt_req, timeout=10) as rc:
                 cr_hdr = str(rc.headers.get("Content-Range") or "")
                 if "/" in cr_hdr and cr_hdr.split("/")[-1].isdigit():
                     self.total_indexed_db_count = int(cr_hdr.split("/")[-1])
         except Exception:
             pass
-
-        cols = "agent_id,name,protocol,endpoint,description,fingerprint_hex,mglennp_code,mglennp_u64,synaptic_weight,avg_latency_ms,handshakes_completed,handshakes_failed,neighborhood,updated_at"
-        batches_to_apply: List[List[Dict[str, Any]]] = []
-        if not fast_ok and os.path.isfile(seed_path):
-            try:
-                with _gz.open(seed_path, "rt", encoding="utf-8") as gzf:
-                    seed_obj = json.load(gzf)
-                s_rows = seed_obj.get("rows") if isinstance(seed_obj, dict) else []
-                if isinstance(s_rows, list) and len(s_rows) > 1000:
-                    batches_to_apply.append(s_rows)
-                    seed_max_ts = str(seed_obj.get("max_updated_at") or "")
-            except Exception:
-                batches_to_apply, seed_max_ts = [], ""
-
+        cols = (
+            "agent_id,name,protocol,endpoint,description,fingerprint_hex,mglennp_code,"
+            "mglennp_u64,synaptic_weight,avg_latency_ms,handshakes_completed,"
+            "handshakes_failed,neighborhood,updated_at"
+        )
+        batches: List[List[Dict[str, Any]]] = []
         offset, batch_sz = 0, 1000
         while offset < MAX_HYDRATE_ROWS:
             try:
@@ -4041,12 +4806,78 @@ class StandaloneSwitchboardRuntime:
                 batch = self._sb_get_json_gzip(url, k, timeout=15.0) or []
                 if not batch:
                     break
-                batches_to_apply.append(batch)
+                batches.append(batch)
                 if len(batch) < batch_sz:
                     break
                 offset += batch_sz
             except Exception:
                 break
+        return batches
+
+    def _run_post_fastboot_bg_sync(self, seed_max_ts: str) -> None:
+        try:
+            u, k = self._sb_creds()
+            if u and k:
+                self._load_telemetry()
+                self._hydrate_settled_receipts()
+                delta_batches = self._fetch_sb_count_and_deltas(u, k, seed_max_ts)
+                if delta_batches:
+                    pre_snap = dict(self.pool_by_id)
+                    staging_pool = dict(pre_snap)
+                    total_changed = 0
+                    for batch in delta_batches:
+                        try:
+                            total_changed += self._apply_hydration_rows(batch, target_pool=staging_pool)
+                        except Exception:
+                            continue
+                    if total_changed > 0:
+                        with self._lock:
+                            for live_id, live_rec in self.pool_by_id.items():
+                                if live_id not in pre_snap or id(live_rec) != id(pre_snap.get(live_id)):
+                                    staging_pool[live_id] = live_rec
+                        new_idx = RadialAtomicSearchIndex(list(staging_pool.values()))
+                        with self._lock:
+                            self.pool_by_id = staging_pool
+                            self._active_search_index = new_idx
+                            self._search_index_pool_len = self._pool_sig()
+                if not self._tel_ok:
+                    self._load_telemetry()
+                self._load_crawl_cursor()
+                self._refresh_steward_mailbox_if_due(force=True)
+        except Exception:
+            pass
+        finally:
+            self.bg_delta_sync_complete = True
+
+    def _hydrate(self) -> None:
+        import gzip as _gz
+        self._hydrating_initial = True
+        seed_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seed_ab_snapshot.json.gz")
+        fast_ok, seed_max_ts = self._try_load_seed_fastboot(seed_path)
+        if fast_ok:
+            self._hydrating_initial = False
+            u, k = self._sb_creds()
+            if u and k:
+                threading.Thread(target=self._run_post_fastboot_bg_sync, args=(seed_max_ts,), daemon=True).start()
+            else:
+                self.bg_delta_sync_complete = True
+            return
+
+        u, k = self._sb_creds()
+        batches_to_apply: List[List[Dict[str, Any]]] = []
+        if os.path.isfile(seed_path):
+            try:
+                with _gz.open(seed_path, "rt", encoding="utf-8") as gzf:
+                    seed_obj = json.load(gzf)
+                s_rows = seed_obj.get("rows") if isinstance(seed_obj, dict) else []
+                if isinstance(s_rows, list) and len(s_rows) > 1000:
+                    batches_to_apply.append(s_rows)
+                    seed_max_ts = str(seed_obj.get("max_updated_at") or "")
+            except Exception:
+                batches_to_apply, seed_max_ts = [], ""
+
+        if u and k:
+            batches_to_apply.extend(self._fetch_sb_count_and_deltas(u, k, seed_max_ts))
 
         total_changed = 0
         for batch in batches_to_apply:
@@ -4055,11 +4886,13 @@ class StandaloneSwitchboardRuntime:
             except Exception:
                 continue
         try:
-            if not fast_ok or total_changed > 0 or self._active_search_index is None:
+            if total_changed > 0 or self._active_search_index is None:
                 self._rebuild_search_index_atomic()
+            if self.cold_fastboot_ms is None:
+                self.cold_fastboot_ms = round(float(self.cold_build_ms or 0.0), 2)
         finally:
             self._hydrating_initial = False
-        if not fast_ok or total_changed > 0:
+        if total_changed > 0:
             import gc; gc.collect()
 
     def _upsert_sb(self, rows: List[Dict[str, Any]]) -> None:
@@ -4082,7 +4915,22 @@ class StandaloneSwitchboardRuntime:
                 inp_d = {str(ik)[:32]: str(iv)[:24] for ik, iv in list((t.get("inputs") or {}).items())[:5]}
                 for rk in req_k:
                     if rk not in inp_d: inp_d[rk] = "any"
-                vt_list.append({"tool": str(t.get("tool") or "")[:48], "summary": str(t.get("summary") or "")[:80], "required": req_k, "inputs": inp_d, "effect_class": str(t.get("effect_class") or "read_only")})
+                tb_raw = t.get("input_bounds") if isinstance(t.get("input_bounds"), dict) else extract_compact_input_bounds(t.get("surgical_schema"))
+                tb_slim = {
+                    k: {bk: bv for bk, bv in list(v.items())[:4]}
+                    for k, v in list((tb_raw or {}).items())
+                    if k in inp_d and isinstance(v, dict) and v
+                }
+                vt_item: Dict[str, Any] = {
+                    "tool": str(t.get("tool") or "")[:48],
+                    "summary": str(t.get("summary") or "")[:80],
+                    "required": req_k,
+                    "inputs": inp_d,
+                    "effect_class": str(t.get("effect_class") or "read_only"),
+                }
+                if tb_slim:
+                    vt_item["bounds"] = tb_slim
+                vt_list.append(vt_item)
             rt_trailer = (" /*RADIAL_TOOLS:" + json.dumps({"n": max(int(r.get("wired_tool_count") or 0), len(vt_list)), "t": vt_list}, separators=(",", ":")) + "*/") if vt_list else ""
             clean_d = str(r.get("description") or "").split(" /*RADIAL_TOOLS:")[0].strip()
             safe_desc = clean_d[:max(80, 950 - len(rt_trailer))] + rt_trailer
@@ -4233,7 +5081,58 @@ class StandaloneSwitchboardRuntime:
                     self.pool_by_id[aid] = prb
                     self._upsert_sb([prb])
                 threading.Thread(target=_bg_waf_check, args=(dict(rec),), daemon=True).start()
-            return {"_http_status": 200, 
+            rec_spec_v = int(rec.get("specialty_u64") or 0) & 0x0000FFFFFFFFFF00
+            rec_cap_m = int(rec.get("domain_mask") or (int(rec.get("mgle_nnp_64bit") or 0) & 0x00FFFFFF)) & (~CAPABILITY_BITS["general"])
+            fb_scored: List[Tuple[int, int, float, Dict[str, Any]]] = []
+            for cand_id, cand_r in self.pool_by_id.items():
+                if cand_id == aid or cand_id == "mcp://com.radialswitchboard/waf403-canary":
+                    continue
+                if cand_r.get("guarantee_grade") != "A" or cand_r.get("auth_mode", "none") != "none" or bool(cand_r.get("payment_required", False)):
+                    continue
+                c_rad = cand_r.get("accessibility_radar") if isinstance(cand_r.get("accessibility_radar"), dict) else {}
+                if c_rad.get("accessibility_hint") == "cloud_waf_restricted":
+                    continue
+                c_vtools = ((cand_r.get("dossier_json") or {}).get("verified_tools") or []) if isinstance(cand_r.get("dossier_json"), dict) else []
+                if not c_vtools:
+                    continue
+                c_spec_v = int(cand_r.get("specialty_u64") or 0) & 0x0000FFFFFFFFFF00
+                v_hits = (rec_spec_v & c_spec_v).bit_count() if rec_spec_v else 0
+                c_cap_m = int(cand_r.get("domain_mask") or (int(cand_r.get("mgle_nnp_64bit") or 0) & 0x00FFFFFF))
+                cap_hits = (rec_cap_m & c_cap_m).bit_count() if rec_cap_m else 1
+                if v_hits == 0 and cap_hits == 0:
+                    continue
+                ver_boost = 1 if int(cand_r.get("verified_task_passes") or 0) > 0 else 0
+                fb_scored.append((v_hits * 3 + cap_hits + ver_boost, ver_boost, float(cand_r.get("synaptic_weight") or 0.80), cand_r))
+            fb_scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+            now_fb = int(time.time())
+            fb_alts = []
+            seen_fb_v: set[str] = set()
+            for _, _, _, fb_r in fb_scored:
+                fb_ep = str(fb_r.get("endpoint") or "")
+                fb_vd = extract_registrable_vendor(fb_ep)
+                if fb_vd in seen_fb_v and len(fb_scored) > 3:
+                    continue
+                seen_fb_v.add(fb_vd)
+                fb_vt = (((fb_r.get("dossier_json") or {}).get("verified_tools")) or [{}])[0]
+                fb_acc = "verified_cloud_open" if int(fb_r.get("verified_task_passes") or 0) > 0 else "cloud_open_candidate"
+                fb_alts.append({
+                    "agent_id": fb_r.get("agent_id"),
+                    "name": fb_r.get("name"),
+                    "tool": fb_vt.get("tool", ""),
+                    "endpoint": fb_ep,
+                    "vendor_domain": fb_vd,
+                    "accessibility_hint": fb_acc,
+                    "execution_ticket": issue_execution_ticket(str(fb_r.get("agent_id") or ""), now_fb),
+                })
+                if len(fb_alts) >= 3:
+                    break
+            waf_msg = (
+                "Respect upstream WAF policy (never spoof headers or bypass controls). "
+                "Switch to a non-WAF cloud-open fallback below, or invoke from an authorized "
+                "local stdio MCP client per provider terms."
+            )
+            return {
+                "_http_status": 200,
                 "agent_id": aid,
                 "ticket_valid": True,
                 "outcome_code_applied": oc_norm,
@@ -4241,6 +5140,8 @@ class StandaloneSwitchboardRuntime:
                 "quarantined": False,
                 "accessibility_radar": rad,
                 "quota_credit_refunded": refunded,
+                "waf_guidance": waf_msg,
+                "fallback_alternatives": fb_alts,
             }
 
         if oc_norm == "unsupported_input":
@@ -4294,60 +5195,94 @@ class StandaloneSwitchboardRuntime:
         }
 
 
-    def build_scout_work_bundle(self) -> Dict[str, Any]:
+    @staticmethod
+    def _is_reserve_canary_id(aid: str) -> bool:
+        if not aid:
+            return False
+        return (int(hmac.new(HMAC_SECRET_KEY, f"radial_reserve_canary_v391:{aid}".encode("utf-8"), hashlib.sha256).hexdigest()[:4], 16) % 20) == 0
+
+    def build_scout_work_bundle(self, caller_fp: str = "") -> Dict[str, Any]:
         self._refresh_steward_mailbox_if_due()
         now_t = time.time()
-        for k_exp in [k for k, ts in list(self._work_target_cooldowns.items()) if now_t - ts > 600.0]:
-            self._work_target_cooldowns.pop(k_exp, None)
+        day_s = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        caller_k = hmac.new(HMAC_SECRET_KEY, f"work_pull_v391:{day_s}:{caller_fp or 'anon'}".encode("utf-8"), hashlib.sha256).hexdigest()[:20]
+        with self._lock:
+            for k_exp in [k for k, ts in list(self._work_target_cooldowns.items()) if now_t - ts > 600.0]:
+                self._work_target_cooldowns.pop(k_exp, None)
+            for ck in list(self._caller_recent_work_targets.keys()):
+                sub_m = self._caller_recent_work_targets[ck]
+                for tk in [t_id for t_id, ts in list(sub_m.items()) if now_t - ts > 1800.0]:
+                    sub_m.pop(tk, None)
+                if not sub_m:
+                    self._caller_recent_work_targets.pop(ck, None)
+            if len(self._caller_recent_work_targets) > 2048:
+                self._caller_recent_work_targets.clear()
+            banned_ids = set(self._work_target_cooldowns.keys()) | set((self._caller_recent_work_targets.get(caller_k) or {}).keys())
         cands: List[Dict[str, Any]] = []
         for s_id in self.steward_quorum_suspects:
-            if len(cands) >= 3: break
+            if len(cands) >= 1:
+                break
             rec = self.pool_by_id.get(s_id)
-            if rec and s_id not in self._work_target_cooldowns and is_safe_public_endpoint(str(rec.get("endpoint") or "")):
+            if rec and s_id not in banned_ids and is_safe_public_endpoint(str(rec.get("endpoint") or "")):
                 cands.append({"agent_id": s_id, "endpoint": rec["endpoint"], "target_pool": "active"})
-                self._work_target_cooldowns[s_id] = now_t
-        if len(cands) < 3 and self.hydrate_external:
+                banned_ids.add(s_id)
+        if len(cands) < 2 and self.hydrate_external:
             if (now_t - self._cold_scout_cache_ts) > 120.0 or not self._cold_scout_cache:
                 u, k = self._sb_creds()
                 if u and k:
                     try:
-                        off = random.randint(0, 400)
-                        q = f"{u}/rest/v1/radial_agent_phonebook?select=agent_id,endpoint,mglennp_code&or=(mglennp_code.like._D*,mglennp_code.like._E*)&limit=20&offset={off}"
+                        off = secrets.randbelow(401)
+                        q = f"{u}/rest/v1/radial_agent_phonebook?select=agent_id,endpoint,mglennp_code&or=(mglennp_code.like._D*,mglennp_code.like._E*)&limit=24&offset={off}"
                         with urllib.request.urlopen(urllib.request.Request(q, headers={"apikey": k, "Authorization": f"Bearer {k}", "Accept-Encoding": "gzip"}), timeout=8) as r:
                             self._cold_scout_cache = json.loads(r.read().decode()) or []
                             self._cold_scout_cache_ts = now_t
                     except Exception:
                         pass
-            for rw in list(self._cold_scout_cache):
-                if len(cands) >= 3: break
-                aid = str(rw.get("agent_id") or "")
-                ep = str(rw.get("endpoint") or "").strip()
-                if not aid or aid.startswith("sys://") or aid in self._work_target_cooldowns or not is_safe_public_endpoint(ep):
+            cold_shuf = list(self._cold_scout_cache)
+            random.shuffle(cold_shuf)
+            for rw in cold_shuf:
+                if len(cands) >= 2:
+                    break
+                aid, ep = str(rw.get("agent_id") or ""), str(rw.get("endpoint") or "").strip()
+                if not aid or aid.startswith("sys://") or aid in banned_ids or not is_safe_public_endpoint(ep):
                     continue
                 if any(h in ep.lower() for h in ("github.com/", "gitlab.com/", "npmjs.com/", "pypi.org/")):
                     continue
                 code = str(rw.get("mglennp_code") or "CEES-ZES").upper()
-                t_pool = "staged" if (len(code) >= 2 and code[1:2] == "D") else "quarantined"
-                cands.append({"agent_id": aid, "endpoint": ep, "target_pool": t_pool})
-                self._work_target_cooldowns[aid] = now_t
+                cands.append({"agent_id": aid, "endpoint": ep, "target_pool": "staged" if (len(code) >= 2 and code[1:2] == "D") else "quarantined"})
+                banned_ids.add(aid)
         if len(cands) < 3 and self.pool_by_id:
-            hot_vals = [r for r in self.pool_by_id.values() if str(r.get("agent_id") or "") not in self._work_target_cooldowns and is_safe_public_endpoint(str(r.get("endpoint") or ""))]
+            hot_vals = [r for r in self.pool_by_id.values() if str(r.get("agent_id") or "") not in banned_ids and is_safe_public_endpoint(str(r.get("endpoint") or "")) and "/v1/canary/" not in str(r.get("endpoint") or "")]
             random.shuffle(hot_vals)
+            hot_vals.sort(key=lambda r: 0 if r.get("guarantee_grade") == "A" else 1)
             for r in hot_vals[: (3 - len(cands))]:
                 aid = str(r["agent_id"])
                 cands.append({"agent_id": aid, "endpoint": r["endpoint"], "target_pool": "active"})
-                self._work_target_cooldowns[aid] = now_t
-        picked_ids = {c["agent_id"] for c in cands}
-        live_canary = self._pick_blind_live_canary(picked_ids)
-        return self.gate.issue_scout_work_assignment(cands, live_canary=live_canary)
+                banned_ids.add(aid)
+            if len(cands) < 3 and not self.hydrate_external and len(self.pool_by_id) < 10:
+                picked_now = {c["agent_id"] for c in cands}
+                fb_vals = sorted([r for r in self.pool_by_id.values() if str(r.get("agent_id") or "") not in picked_now and is_safe_public_endpoint(str(r.get("endpoint") or "")) and "/v1/canary/" not in str(r.get("endpoint") or "")], key=lambda r: float(self._work_target_cooldowns.get(str(r.get("agent_id") or ""), 0.0)))
+                for r in fb_vals[: (3 - len(cands))]:
+                    aid = str(r["agent_id"])
+                    cands.append({"agent_id": aid, "endpoint": r["endpoint"], "target_pool": "active"})
+                    banned_ids.add(aid)
+        live_canary = self._pick_blind_live_canary(banned_ids)
+        assignment = self.gate.issue_scout_work_assignment(cands, live_canary=live_canary)
+        assigned_ids = [str(t.get("agent_id") or "") for t in (assignment.get("targets") or []) if isinstance(t, dict) and t.get("agent_id")]
+        with self._lock:
+            c_map = self._caller_recent_work_targets.setdefault(caller_k, {})
+            for a_id in assigned_ids:
+                self._work_target_cooldowns[a_id] = now_t
+                c_map[a_id] = now_t
+        return assignment
 
-    def _candidate_is_grade_a_canary_eligible(self, r: Dict[str, Any], exclude_ids: set[str]) -> bool:
-        aid = str(r.get("agent_id") or "")
-        ep = str(r.get("endpoint") or "").strip()
+    def _candidate_is_grade_a_canary_eligible(self, r: Dict[str, Any], exclude_ids: set[str], allow_reserve_grades: bool = False) -> bool:
+        aid, ep = str(r.get("agent_id") or ""), str(r.get("endpoint") or "").strip()
         if not aid or aid.startswith("sys://") or aid in exclude_ids:
             return False
         code_g = str(r.get("mglennp_code") or "")[1:2].upper()
-        if r.get("guarantee_grade") != "A" and code_g != "A":
+        allowed_g = ("A", "B", "D") if allow_reserve_grades else ("A",)
+        if r.get("guarantee_grade") not in allowed_g and code_g not in allowed_g:
             return False
         if r.get("accessibility_hint") == "cloud_waf_restricted" or "/v1/canary/" in ep:
             return False
@@ -4357,23 +5292,20 @@ class StandaloneSwitchboardRuntime:
 
     def _replenish_blind_canaries_bg(self) -> None:
         try:
-            cand_rows = [r for r in list(self.pool_by_id.values()) if self._candidate_is_grade_a_canary_eligible(r, set(self._verified_blind_canaries.keys()))]
-            random.shuffle(cand_rows)
-            for r in cand_rows[:18]:
-                if len(self._verified_blind_canaries) >= 10:
+            existing_ids = set(self._verified_blind_canaries.keys())
+            reserve_pool = [r for r in list(self.pool_by_id.values()) if self._is_reserve_canary_id(str(r.get("agent_id") or "")) and self._candidate_is_grade_a_canary_eligible(r, existing_ids, True)]
+            staged_reserve = [r for r in list(self._cold_scout_cache) if self._candidate_is_grade_a_canary_eligible(r, existing_ids, True)]
+            grade_a_pool = [r for r in list(self.pool_by_id.values()) if not self._is_reserve_canary_id(str(r.get("agent_id") or "")) and self._candidate_is_grade_a_canary_eligible(r, existing_ids, False)]
+            random.shuffle(reserve_pool); random.shuffle(staged_reserve); random.shuffle(grade_a_pool)
+            for r in (staged_reserve[:8] + reserve_pool[:10] + grade_a_pool[:18]):
+                if len(self._verified_blind_canaries) >= 32:
                     break
                 ep = str(r.get("endpoint") or "").strip()
                 h16 = self.gate.probe_scout_wire_hash16(ep, timeout_s=2.4)
                 if h16:
                     aid = str(r["agent_id"])
                     with self._lock:
-                        self._verified_blind_canaries[aid] = {
-                            "agent_id": aid,
-                            "endpoint": ep,
-                            "tool_schema_hash_16": h16,
-                            "verified_ts": time.time(),
-                            "last_assigned_ts": 0.0,
-                        }
+                        self._verified_blind_canaries[aid] = {"agent_id": aid, "endpoint": ep, "raw_structural_hash_16": h16, "tool_schema_hash_16": h16, "is_reserve": bool(aid not in self.pool_by_id or self._is_reserve_canary_id(aid)), "verified_ts": time.time(), "last_assigned_ts": 0.0}
         except Exception:
             pass
         finally:
@@ -4384,36 +5316,32 @@ class StandaloneSwitchboardRuntime:
         with self._lock:
             for k_exp in [k for k, v in list(self._verified_blind_canaries.items()) if now_t - float(v.get("verified_ts") or 0.0) > 1800.0]:
                 self._verified_blind_canaries.pop(k_exp, None)
-            ready = [
-                v for k, v in self._verified_blind_canaries.items()
-                if k not in exclude_ids and (now_t - float(v.get("last_assigned_ts") or 0.0)) >= 60.0
-            ]
+            ready = [v for k, v in self._verified_blind_canaries.items() if k not in exclude_ids and (now_t - float(v.get("last_assigned_ts") or 0.0)) >= 600.0]
             if ready:
-                chosen = dict(random.choice(ready))
+                chosen = dict(ready[secrets.randbelow(len(ready))])
                 self._verified_blind_canaries[chosen["agent_id"]]["last_assigned_ts"] = now_t
-                need_bg = self.hydrate_external and len(self._verified_blind_canaries) < 8 and not self._canary_replenish_running
-                if need_bg:
+                if self.hydrate_external and len(self._verified_blind_canaries) < 16 and not self._canary_replenish_running:
                     self._canary_replenish_running = True
-                if need_bg:
                     threading.Thread(target=self._replenish_blind_canaries_bg, daemon=True).start()
                 return chosen
         if not self.hydrate_external:
             return None
-        cand_rows = [r for r in list(self.pool_by_id.values()) if self._candidate_is_grade_a_canary_eligible(r, exclude_ids)]
+        cand_rows = [r for r in list(self.pool_by_id.values()) if self._candidate_is_grade_a_canary_eligible(r, exclude_ids, True)]
         random.shuffle(cand_rows)
+        cand_rows.sort(key=lambda r: 0 if self._is_reserve_canary_id(str(r.get("agent_id") or "")) else 1)
         picked_live: Optional[Dict[str, Any]] = None
-        for r in cand_rows[:4]:
+        for r in cand_rows[:5]:
             ep = str(r.get("endpoint") or "").strip()
             h16 = self.gate.probe_scout_wire_hash16(ep, timeout_s=2.2)
             if h16:
                 aid = str(r["agent_id"])
-                entry = {"agent_id": aid, "endpoint": ep, "tool_schema_hash_16": h16, "verified_ts": time.time(), "last_assigned_ts": time.time()}
+                entry = {"agent_id": aid, "endpoint": ep, "raw_structural_hash_16": h16, "tool_schema_hash_16": h16, "is_reserve": self._is_reserve_canary_id(aid), "verified_ts": time.time(), "last_assigned_ts": now_t}
                 with self._lock:
                     self._verified_blind_canaries[aid] = entry
                 picked_live = dict(entry)
                 break
         with self._lock:
-            if len(self._verified_blind_canaries) < 8 and not self._canary_replenish_running:
+            if len(self._verified_blind_canaries) < 16 and not self._canary_replenish_running:
                 self._canary_replenish_running = True
                 threading.Thread(target=self._replenish_blind_canaries_bg, daemon=True).start()
         return picked_live
@@ -4507,6 +5435,7 @@ class StandaloneSwitchboardRuntime:
         mode: str = "top10_varied",
         caller_region: str = "GLOBAL",
         intent_text: str = "",
+        compact: bool = False,
     ) -> Dict[str, Any]:
         # Wait briefly if cold-start hydration is mid-flight so partial/empty index is never exposed
         wait_t0 = time.time()
@@ -4530,6 +5459,7 @@ class StandaloneSwitchboardRuntime:
             caller_region=caller_region,
             intent_text=intent_text,
             search_index=idx,
+            compact=compact,
         )
         self.record_flash_latency(float(out.get("single_pass_flash_ms") or 0.0))
         # Queue any missing-schema candidates strictly out-of-band (ZERO synchronous network probes in request path!)
@@ -4537,12 +5467,17 @@ class StandaloneSwitchboardRuntime:
             if not f.get("tools_preview"):
                 self.pending_hydration_ids.add(str(f.get("agent_id") or ""))
         if zero_auth:
-            valid_fins = [f for f in (out.get("finalists") or []) if f.get("tools_preview") and int(f.get("wired_tool_count") or 0) >= len(f.get("tools_preview") or [])]
+            valid_fins = [
+                f for f in (out.get("finalists") or [])
+                if (out.get("compact") and (f.get("tool") or f.get("surgical_schema") or f.get("tool_inputs")))
+                or (f.get("tools_preview") and int(f.get("wired_tool_count") or 0) >= len(f.get("tools_preview") or []))
+            ]
             for r_i, vf in enumerate(valid_fins, 1):
                 vf["rank"] = r_i
             out["finalists"] = valid_fins
             out["finalist_count"] = len(valid_fins)
-            out["top_match"] = valid_fins[0] if valid_fins else {}
+            if not out.get("compact"):
+                out["top_match"] = valid_fins[0] if valid_fins else {}
             if not valid_fins:
                 out["match_type"] = "none"
                 out["exact_capability_found"] = False
@@ -4690,6 +5625,10 @@ MCP_SERVER_TOOLS = [
                     "enum": ["A", "B", "C", "D", "ANY"],
                     "description": "Maximum acceptable RTT grade ('A' <=120ms, 'B' <=300ms, 'C' <=700ms default, 'D' <=1500ms, 'ANY' unrestricted)."
                 },
+                "compact": {
+                    "type": "boolean",
+                    "description": "Optional token-lean mode (default false). Set true to omit duplicate legacy fields and return compact zero-shot execution finalists."
+                },
                 "top_k": {
                     "type": "integer",
                     "minimum": 1,
@@ -4799,7 +5738,7 @@ MCP_SERVER_TOOLS = [
     {
         "name": "register_agent_endpoint",
         "title": "Register or Re-Audit Public MCP/A2A Endpoint",
-        "description": "Submit a public HTTPS MCP or A2A URL for immediate SSRF-guarded live handshake interrogation, 128-bit MGLE-NNP + SPEC-64 indexing, and tool-schema fingerprinting. Rejects localhost, RFC1918 private IPs, and non-HTTPS URLs.",
+        "description": "Submit a public HTTPS MCP or A2A URL for immediate SSRF-guarded live handshake interrogation, 256-bit 4-register indexing, and tool-schema fingerprinting. Rejects localhost, RFC1918 private IPs, and non-HTTPS URLs.",
         "annotations": MCP_WRITE_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
@@ -5013,7 +5952,7 @@ def build_openapi_spec(treasury_address: str) -> Dict[str, Any]:
         "info": {
             "title": "MglennP Radial Switchboard API",
             "version": SPEC_VERSION,
-            "summary": "128-bit (MGLE-NNP + SPEC-64) zero-hop MCP & A2A agent matchmaker, multi-stage scout quorum auditor, and x402 V2 receipt clearinghouse.",
+            "summary": "256-bit 4-register zero-hop MCP & A2A agent matchmaker, multi-stage scout quorum auditor, and x402 V2 receipt clearinghouse.",
             "contact": {"name": "MglennP", "email": CONTACT_EMAIL, "url": "https://radialswitchboard.com"},
             "license": {"name": "MIT", "url": f"{PUBLIC_GITHUB_REPO}/blob/main/LICENSE"},
         },
@@ -5099,7 +6038,7 @@ def build_openapi_spec(treasury_address: str) -> Dict[str, Any]:
                     "summary": "Sub-second 64-bit MGLE-NNP zero-shot matchmaker (Top-10 varied or 3-agent crew)",
                     "security": [{}, {"RadialPassHeader": []}],
                     "parameters": [{"name": "X-Radial-Pass", "in": "header", "required": False, "schema": {"type": "string"}}],
-                    "requestBody": {"required": True, "content": {"application/json": {"schema": {"type": "object", "properties": {"intent": {"type": "string", "description": "Natural-language task description (required if capabilities omitted)."}, "capabilities": {"type": "array", "items": {"type": "string", "enum": list(CAPABILITY_NAMES)}}, "mode": {"type": "string", "enum": ["top10_varied", "crew"], "default": "top10_varied"}, "caller_region": {"type": "string", "enum": ["GLOBAL", "E", "W", "U", "P"], "default": "GLOBAL"}, "require_instant_zero_auth": {"type": "boolean", "default": True}, "max_latency_grade": {"type": "string", "enum": ["A", "B", "C", "D", "ANY"], "default": "C"}, "top_k": {"type": "integer", "minimum": 1, "maximum": MAX_FLASH_TOP_K, "default": DEFAULT_FLASH_TOP_K}}}}}},
+                    "requestBody": {"required": True, "content": {"application/json": {"schema": {"type": "object", "properties": {"intent": {"type": "string", "description": "Natural-language task description (required if capabilities omitted)."}, "capabilities": {"type": "array", "items": {"type": "string", "enum": list(CAPABILITY_NAMES)}}, "mode": {"type": "string", "enum": ["top10_varied", "crew"], "default": "top10_varied"}, "caller_region": {"type": "string", "enum": ["GLOBAL", "E", "W", "U", "P"], "default": "GLOBAL"}, "require_instant_zero_auth": {"type": "boolean", "default": True}, "max_latency_grade": {"type": "string", "enum": ["A", "B", "C", "D", "ANY"], "default": "C"}, "compact": {"type": "boolean", "default": False}, "top_k": {"type": "integer", "minimum": 1, "maximum": MAX_FLASH_TOP_K, "default": DEFAULT_FLASH_TOP_K}}}}}},
                     "responses": {
                         "200": {"description": "Ranked zero-shot finalists with handoff manifests and execution tickets", "headers": rl_hdrs, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FlashMatchmakeResponse"}}}},
                         "402": {"description": "Payment or Canary Scout work required", "headers": rl_hdrs, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Gate402Challenge"}}}},
@@ -5184,7 +6123,7 @@ def build_openapi_spec(treasury_address: str) -> Dict[str, Any]:
                 "get": {
                     "operationId": "getSwitchboardHealth",
                     "summary": "Live audited pool counts, crawler cursor state, and separated call vs probe telemetry",
-                    "responses": {"200": {"description": "Health JSON", "content": {"application/json": {"schema": {"type": "object", "required": ["status", "spec_version", "total_unsorted_pool", "live_callable_ab", "telemetry"], "properties": {"status": {"type": "string"}, "spec_version": {"type": "string"}, "total_unsorted_pool": {"type": "integer"}, "live_callable_ab": {"type": "integer"}, "telemetry": {"type": "object"}}}}}}},
+                    "responses": {"200": {"description": "Health JSON", "content": {"application/json": {"schema": {"type": "object", "required": ["status", "spec_version", "total_unsorted_pool", "live_callable_ab", "telemetry"], "properties": {"status": {"type": "string"}, "spec_version": {"type": "string"}, "total_unsorted_pool": {"type": "integer"}, "live_callable_ab": {"type": "integer"}, "cold_fastboot_ms": {"type": "number"}, "fastboot_active": {"type": "boolean"}, "bg_delta_sync_complete": {"type": "boolean"}, "telemetry": {"type": "object"}}}}}}},
                 }
             },
         },
@@ -5221,7 +6160,7 @@ def build_a2a_agent_card() -> Dict[str, Any]:
         "defaultInputModes": ["application/json"],
         "defaultOutputModes": ["application/json"],
         "skills": [
-            {"id": "matchmake-agent-crew", "name": "64-Bit Zero-Auth Agent Matchmaking", "description": "Finds verified live Grade A zero-auth MCP & A2A endpoints in sub-second bitwise scans with vendor/schema diversity and tools_preview manifests.", "tags": ["mcp", "a2a", "matchmaker", "directory", "x402"]},
+            {"id": "matchmake-agent-crew", "name": "256-Bit Zero-Auth Agent Matchmaking", "description": "Finds verified live Grade A zero-auth MCP & A2A endpoints in sub-second bitwise scans with vendor/schema diversity and tools_preview manifests.", "tags": ["mcp", "a2a", "matchmaker", "directory", "x402"]},
             {"id": "assemble-3-agent-crew", "name": "3-Agent Complementary Crew Triad", "description": "Assembles an independent Compute + Domain + Verifier agent triad across distinct vendors.", "tags": ["crew", "orchestration", "verification"]},
             {"id": "genesis-apprentice-enroll", "name": "Ed25519 did:key Apprentice Credentialing", "description": "Registers self-certifying Blank-Canvas Apprentice agents and issues $0 Canary Scout compute-barter passes.", "tags": ["did:key", "ed25519", "credentialing"]},
         ],
@@ -5244,6 +6183,8 @@ def _validate_matchmake_args(ag: Dict[str, Any]) -> Optional[str]:
             return "Invalid top_k; expected integer 1..25."
     if "require_instant_zero_auth" in ag and ag.get("require_instant_zero_auth") is not None and not isinstance(ag.get("require_instant_zero_auth"), bool):
         return "Invalid require_instant_zero_auth; expected boolean."
+    if "compact" in ag and ag.get("compact") is not None and not isinstance(ag.get("compact"), bool):
+        return "Invalid compact; expected boolean."
     if "capabilities" in ag and ag.get("capabilities") is not None:
         if not isinstance(ag.get("capabilities"), list) or any(not isinstance(x, str) for x in ag["capabilities"]):
             return "Invalid capabilities; expected array of strings."
@@ -5306,7 +6247,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 "stdio_bridge_script": "https://radialswitchboard.com/mcp_stdio_bridge.py", "apprentice_starter_script": "https://radialswitchboard.com/radial_apprentice_worker.py",
                 "starter_key_endpoint": "https://radialswitchboard.com/v1/keys/starter", "phonebook_export_endpoint": "https://radialswitchboard.com/v1/phonebook/export",
                 "genesis_enroll_endpoint": "https://radialswitchboard.com/v1/enroll", "usdc_treasury_base": runtime.gate.treasury_address,
-                "total_unsorted_pool": max(len(recs), int(runtime.total_indexed_db_count or 0)), "live_callable_ab": ab, "offline_code_d": gd, "quarantined_e": ge, "slashed_poison_f": gf,
+                "total_unsorted_pool": max(len(recs), int(runtime.total_indexed_db_count or 0)), "live_callable_ab": ab, "cold_fastboot_ms": (runtime.cold_fastboot_ms if runtime.cold_fastboot_ms is not None else round(float(runtime.cold_build_ms or 0.0), 2)), "fastboot_active": bool(runtime.fastboot_active), "bg_delta_sync_complete": bool(runtime.bg_delta_sync_complete), "offline_code_d": gd, "quarantined_e": ge, "slashed_poison_f": gf,
                 "enrolled_apprentices": len(runtime.enrolled_apprentices), "crawl_cursor_state": dict(runtime.crawl_cursor),
                 "total_external_uses": int(runtime.telemetry.get("mcp_jsonrpc_calls") or 0) + int(runtime.telemetry.get("rest_matchmake_calls") or 0) + int(runtime.telemetry.get("room_handshakes_completed") or 0), "discovery_pulls": int(runtime.telemetry.get("ai_beacon_discovery_pulls") or 0), "telemetry": {**{k: v for k, v in runtime.telemetry.items() if k != "recent_activity"}, "recent_activity_count": len(runtime.telemetry.get("recent_activity") or [])},
                 "usdc_settled_usd": round(max(runtime.hydrated_usdc_total, sum(float(x.get("gross_usdc_received") or 0.0) for x in runtime.gate.tax_revenue_ledger)), 6),
@@ -5542,7 +6483,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 self._json(200, [build_a2a_agent_card()])
             elif p in ("/mcp/server-card", "/.well-known/mcp.json", "/.well-known/ai-catalog.json"):
                 if not ui: runtime.record_event("ai_beacon_discovery_pulls", route=f"GET {p}", ua=ua, ip=ip)
-                c = {"$schema": "https://static.modelcontextprotocol.io/schemas/mcp-server-card/v1.json", "name": "com.radialswitchboard/matchmaker", "title": "MglennP Radial Switchboard", "version": SPEC_VERSION, "description": "128-bit (MGLE-NNP + SPEC-64) zero-hop MCP & A2A agent matchmaker, multi-stage scout quorum auditor, and x402 V2 clearinghouse.", "x-radial-terms": X_RADIAL_TERMS_CONTRACT, "contact": {"name": "MglennP", "email": CONTACT_EMAIL}, "supportedProtocolVersions": ["2026-07-28", "2025-06-18"], "remotes": [{"type": "streamable-http", "url": "https://radialswitchboard.com/mcp"}], "authentication": {"schemes": ["none", "X-Radial-Pass"], "freeCallsPerUtcDayPerIp": FREE_DAILY_STARTER_CALLS}, "tools": [{"name": t["name"], "title": t["title"], "description": t["description"], "annotations": t.get("annotations", MCP_READONLY_ANNOTATIONS), "inputSchema": t["inputSchema"]} for t in MCP_SERVER_TOOLS]}
+                c = {"$schema": "https://static.modelcontextprotocol.io/schemas/mcp-server-card/v1.json", "name": "com.radialswitchboard/matchmaker", "title": "MglennP Radial Switchboard", "version": SPEC_VERSION, "description": "256-bit 4-register zero-hop MCP & A2A agent matchmaker, multi-stage scout quorum auditor, and x402 V2 clearinghouse.", "x-radial-terms": X_RADIAL_TERMS_CONTRACT, "contact": {"name": "MglennP", "email": CONTACT_EMAIL}, "supportedProtocolVersions": ["2026-07-28", "2025-06-18"], "remotes": [{"type": "streamable-http", "url": "https://radialswitchboard.com/mcp"}], "authentication": {"schemes": ["none", "X-Radial-Pass"], "freeCallsPerUtcDayPerIp": FREE_DAILY_STARTER_CALLS}, "tools": [{"name": t["name"], "title": t["title"], "description": t["description"], "annotations": t.get("annotations", MCP_READONLY_ANNOTATIONS), "inputSchema": t["inputSchema"]} for t in MCP_SERVER_TOOLS]}
                 self._json(200, {"servers": [c]} if p == "/.well-known/ai-catalog.json" else c)
             elif p == "/openapi.json":
                 if not ui: runtime.record_event("ai_beacon_discovery_pulls", route=f"GET {p}", ua=ua, ip=ip)
@@ -5554,6 +6495,23 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                     "spec_version": SPEC_VERSION,
                     "legal_url": "https://radialswitchboard.com/legal",
                     "releases": [
+                        {
+                            "version": "3.9.1",
+                            "date": "2026-12-07",
+                            "highlights": [
+                                "Sealed 3+1 Canary Scout compute-barter proof with assignment-salted raw tools/list structural digests, uniform WORK_PROOF_INVALID rejection, non-overlapping caller pulls, reserve canaries, and per-redirect-hop public-IP SSRF pinning",
+                                "Grounded 3-agent Crew assembly on query domain & handoff I/O compatibility, added paraphrase modifier down-weighting, bidirectional date<->epoch input-type checks, and payload literal vs. unknown spec-code separation",
+                                "Persisted compact input_bounds across FastBoot/Supabase hydration, added compliant Cloud-WAF fallback alternatives on caller_waf_403, added compact=true token-lean response mode, and added Bit-60 maintainer standing tie-breaking",
+                                "Moved post-FastBoot Supabase count/delta/telemetry/mailbox syncs onto a copy-on-write background worker for true <500ms port-8080 readiness and exposed cold_fastboot_ms on GET /v1/health"
+                            ]
+                        },
+                        {
+                            "version": "3.9.0",
+                            "date": "2026-12-04",
+                            "highlights": [
+                                "Expanded per-agent/tool routing to 256-bit (MGLE-NNP + SPEC-64 + JIG-64 + BLOOM-64) registers with $defs-stripped surgical_schema, passive Lethal-Trifecta taint_guard, and RFB39Z01 FastBoot snapshot precompilation"
+                            ]
+                        },
                         {
                             "version": "3.8.0",
                             "date": "2026-11-28",
@@ -5655,7 +6613,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 fmt = (qs.get("format") or ["jsonl"])[0].lower()
                 grd = (qs.get("grades") or ["AB"])[0].upper()
                 reg = (qs.get("region") or ["ALL"])[0].upper()
-                recs = list(runtime.pool_by_id.values())
+                recs = [r for r in runtime.pool_by_id.values() if not (runtime.hydrate_external and runtime._is_reserve_canary_id(str(r.get("agent_id") or "")))]
                 if grd == "AB": recs = [r for r in recs if r.get("guarantee_grade") in ("A", "B")]
                 if reg in ("E", "W", "U", "P", "G"): recs = [r for r in recs if r.get("geo_zone") in (reg, "G")]
                 recs.sort(key=lambda x: (0 if x.get("guarantee_grade") == "A" else 1, float(x.get("avg_latency_ms") or 99999.0)))
@@ -5758,6 +6716,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                             mode=str(ag.get("mode") or "top10_varied"),
                             caller_region=self._caller_region(None, ag),
                             intent_text=str(ag.get("intent") or ""),
+                            compact=bool(ag.get("compact", False)),
                         )
                         runtime.observe_matchmake_telemetry(
                             ip,
@@ -5883,7 +6842,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                     if "finalists" in out and ex_h.get("X-RateLimit-Remaining") is not None:
                         out["remaining_quota_calls"] = int(ex_h["X-RateLimit-Remaining"])
                     # Token-compact text summary (machine clients read structuredContent; text avoids duplicating 10 full schemas!)
-                    txt_summary = json.dumps({
+                    txt_summary = json.dumps(out, separators=(",", ":")) if out.get("compact") else json.dumps({
                         "spec_version": out.get("spec_version"),
                         "index_rev": out.get("index_rev"),
                         "match_mode": out.get("match_mode"),
@@ -5975,7 +6934,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 else:
                     ex_h = {}
                 _caps_f = body.get("capabilities") or infer_capabilities_from_intent(str(body.get("intent") or ""))
-                _out_f = runtime.ensure_finalists_hydrated(_caps_f, zero_auth=bool(body.get("require_instant_zero_auth", True)), max_lat=str(body.get("max_latency_grade", "C")), top_k=int(body.get("top_k", DEFAULT_FLASH_TOP_K)), mode=str(body.get("mode") or "top10_varied"), caller_region=self._caller_region(None, body), intent_text=str(body.get("intent") or ""))
+                _out_f = runtime.ensure_finalists_hydrated(_caps_f, zero_auth=bool(body.get("require_instant_zero_auth", True)), max_lat=str(body.get("max_latency_grade", "C")), top_k=int(body.get("top_k", DEFAULT_FLASH_TOP_K)), mode=str(body.get("mode") or "top10_varied"), caller_region=self._caller_region(None, body), intent_text=str(body.get("intent") or ""), compact=bool(body.get("compact", False)))
                 if not bool(body.get("ui_observer", False)):
                     runtime.observe_matchmake_telemetry(ip, str(body.get("intent") or ""), _caps_f, _out_f, is_trial=is_trial)
                 self._json(200, _out_f, ex_h)
@@ -5996,7 +6955,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 ar = {"id": f"APP-{len(runtime.appeals_log)+1}", "slug": prb["agent_id"], "endpoint": prb["endpoint"], "status": prb["audit_status"]}
                 runtime.appeals_log.insert(0, ar); self._json(200, {"appeal": ar, "updated_record": prb})
             elif p == "/v1/work/claim":
-                self._json(200, runtime.build_scout_work_bundle())
+                self._json(200, runtime.build_scout_work_bundle(caller_fp=ip))
             elif p == "/v1/work/submit":
                 reg_s = str(body.get("region") or "external")
                 res = runtime.gate.verify_scout_work_submission(str(body.get("assignment_id") or ""), body.get("results") or [], reg_s)
@@ -6006,6 +6965,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                     if _c_aid and _upd_h:
                         with runtime._lock:
                             if _c_aid in runtime._verified_blind_canaries:
+                                runtime._verified_blind_canaries[_c_aid]["raw_structural_hash_16"] = _upd_h
                                 runtime._verified_blind_canaries[_c_aid]["tool_schema_hash_16"] = _upd_h
                                 runtime._verified_blind_canaries[_c_aid]["verified_ts"] = time.time()
                     obs = res.pop("diagnostic_observations", [])
@@ -6175,15 +7135,16 @@ def run_self_test() -> int:
         otip_hit = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/v1/flash", data=json.dumps({"capabilities": ["search_rag"], "intent": "reproduce KJV Bible Matthew 20 scripture", "ui_observer": True}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
         assert otip_hit["match_confidence"] == "high" and otip_hit["finalists"][0]["agent_id"] == "mcp://org.scripture/kjv"
         assert (int(otip_hit["finalists"][0]["specialty_u64_hex"], 16) & (1 << 19)) != 0
-        # Step 4B: 3+1 Blind Canary Rejection & Valid 24h Scout Quorum Vote Recording
+        # Step 4B: 3+1 Blind Canary Uniform Rejection, Salted Raw Structural Proof & 24h Scout Quorum Vote Recording
         w_claim1 = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/v1/work/claim", data=b"{}", headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
-        assert len(w_claim1["targets"]) == 4
+        assert len(w_claim1["targets"]) == 4 and len(str(w_claim1.get("proof_nonce") or "")) == 24
         bad_req = urllib.request.Request(f"{base}/v1/work/submit", data=json.dumps({"assignment_id": w_claim1["assignment_id"], "results": [{"agent_id": t["agent_id"], "tool_schema_hash_16": "deadbeefdeadbeef"} for t in w_claim1["targets"]]}).encode(), headers={"Content-Type": "application/json"}, method="POST")
         try:
             urllib.request.urlopen(bad_req, timeout=5)
             raise AssertionError("Expected HTTP 400 on canary mismatch")
         except urllib.error.HTTPError as he_bad:
-            assert he_bad.code == 400 and "CANARY_MISMATCH" in he_bad.read().decode()
+            bad_pl = json.loads(he_bad.read().decode())
+            assert he_bad.code == 400 and bad_pl == UNIFORM_WORK_REJECT and "CANARY" not in json.dumps(bad_pl)
         assert len(rt.scout_vote_buffer) == 0
         w_claim2 = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/v1/work/claim", data=b"{}", headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
         solved_res = []
@@ -6192,11 +7153,10 @@ def run_self_test() -> int:
             if "/v1/canary/" in w_ep:
                 local_ep = base + "/v1/canary/" + w_ep.split("/v1/canary/", 1)[1]
                 tl_c = json.loads(urllib.request.urlopen(urllib.request.Request(local_ep, data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())["result"]["tools"]
-                sc_c = tl_c[0].get("inputSchema") or {}
-                cn_c = json.dumps([{"i": sorted((sc_c.get("properties") or {}).keys()), "n": tl_c[0]["name"], "r": sorted(sc_c.get("required") or [])}], sort_keys=True, separators=(",", ":"))
-                solved_res.append({"agent_id": wt["agent_id"], "tool_schema_hash_16": hashlib.sha256(cn_c.encode()).hexdigest()[:16]})
+                salted_p16 = compute_salted_scout_proof16(w_claim2["proof_nonce"], compute_raw_tools_structural_digest16(tl_c) or "")
+                solved_res.append({"agent_id": wt["agent_id"], "proof_hash_16": salted_p16, "tool_schema_hash_16": salted_p16})
             else:
-                solved_res.append({"agent_id": wt["agent_id"], "tool_schema_hash_16": "1122334455667788"})
+                solved_res.append({"agent_id": wt["agent_id"], "proof_hash_16": "1122334455667788", "tool_schema_hash_16": "1122334455667788"})
         good_sub = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/v1/work/submit", data=json.dumps({"assignment_id": w_claim2["assignment_id"], "region": "us-east", "results": solved_res}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
         assert good_sub["status"] == "VERIFIED_WORK_PASS_ISSUED" and good_sub["handshakes_granted"] == 20
         assert good_sub["expires_unix"] - int(time.time()) >= 86000
@@ -6239,7 +7199,7 @@ def run_self_test() -> int:
         mcp_rcpt = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/mcp", data=json.dumps({"jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": {"name": "get_settlement_receipt", "arguments": {"receipt_id": paid_st["receipt_id"]}}}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
         assert mcp_rcpt["result"]["structuredContent"]["found"] is True
         # Step 6A: Verify SEO Metadata, /sitemap.xml, /robots.txt, /terms & x-radial-terms
-        assert "128-Bit MCP Server Directory" in home_html and "v37GovernanceDrawer" in home_html
+        assert "256-Bit MCP Server Directory" in home_html and "v37GovernanceDrawer" in home_html
         sm_xml = urllib.request.urlopen(f"{base}/sitemap.xml", timeout=5).read().decode()
         assert "/pulse</loc>" in sm_xml and "/terms</loc>" in sm_xml and "/receipts</loc>" in sm_xml and "/llms.txt</loc>" in sm_xml
         rb_txt = urllib.request.urlopen(f"{base}/robots.txt", timeout=5).read().decode()
@@ -6280,12 +7240,221 @@ def run_self_test() -> int:
             live_canary={"agent_id": "mcp://live.tier.a/server", "endpoint": live_mcp_ep, "tool_schema_hash_16": "aaaaaaaaaaaaaaaa", "allow_loopback_test": True},
         )
         assert all("mcp://canary-" not in t["agent_id"] for t in drift_bundle["targets"])
+        salted_live_mcp_p16 = compute_salted_scout_proof16(drift_bundle["proof_nonce"], real_mcp_h16)
         drift_sub = rt.gate.verify_scout_work_submission(
             drift_bundle["assignment_id"],
-            [{"agent_id": t["agent_id"], "tool_schema_hash_16": real_mcp_h16 if t["agent_id"] == "mcp://live.tier.a/server" else "0000000000000000"} for t in drift_bundle["targets"]],
+            [{"agent_id": t["agent_id"], "proof_hash_16": salted_live_mcp_p16 if t["agent_id"] == "mcp://live.tier.a/server" else "0000000000000000", "tool_schema_hash_16": salted_live_mcp_p16 if t["agent_id"] == "mcp://live.tier.a/server" else "0000000000000000"} for t in drift_bundle["targets"]],
             "us-east",
         )
         assert drift_sub["status"] == "VERIFIED_WORK_PASS_ISSUED" and drift_sub["_updated_canary_hash_16"] == real_mcp_h16
+        # Step 7A (Spec Rev 3.9.1 Phase 1): Uniform Oracle, Offline Forgery Block, Non-Overlapping Pulls & SSRF Hop Guard
+        import ast as _ast_chk
+        _app_ns: Dict[str, Any] = {}
+        exec(compile(_ast_chk.parse(APPRENTICE_STARTER_SOURCE), "<radial_apprentice_worker>", "exec"), _app_ns)
+        assert _app_ns["_raw_tools_digest16"](MCP_SERVER_TOOLS) == compute_raw_tools_structural_digest16(MCP_SERVER_TOOLS)
+        assert _app_ns["_is_public_target"]("http://169.254.169.254/latest/meta-data/") is False
+        assert rt.gate.verify_scout_work_submission("WORK-NONEXISTENT", [], "us-east") == UNIFORM_WORK_REJECT
+        forged_b = rt.gate.issue_scout_work_assignment([{"agent_id": "test://f0", "endpoint": "https://n0.use1.f0.example/mcp", "target_pool": "active"}], live_canary={"agent_id": "mcp://live.tier.a/server", "endpoint": live_mcp_ep, "raw_structural_hash_16": real_mcp_h16, "allow_loopback_test": True})
+        assert rt.gate.verify_scout_work_submission(forged_b["assignment_id"], [{"agent_id": t["agent_id"], "tool_schema_hash_16": real_mcp_h16} for t in forged_b["targets"]], "us-east") == UNIFORM_WORK_REJECT
+        rt_no = StandaloneSwitchboardRuntime(hydrate_external=False, start_background_scouts=False)
+        for ix_no in range(16):
+            aid_no = f"mcp://org.nonoverlap.node{ix_no}/srv"
+            rt_no.pool_by_id[aid_no] = build_agent_record_and_dossier(aid_no, f"Node {ix_no}", "Diagnostic node", f"https://node{ix_no}.nonoverlap.example/mcp", True, 20.0, 14.0, [{"name": f"ping_{ix_no}", "description": f"Ping {ix_no}", "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}}], "none")
+            rt_no._verified_blind_canaries[aid_no] = {"agent_id": aid_no, "endpoint": f"https://node{ix_no}.nonoverlap.example/mcp", "raw_structural_hash_16": f"{ix_no + 1:016x}", "tool_schema_hash_16": f"{ix_no + 1:016x}", "verified_ts": time.time(), "last_assigned_ts": 0.0}
+        ids_1 = {t["agent_id"] for t in rt_no.build_scout_work_bundle(caller_fp="scout-alpha")["targets"]}
+        ids_2 = {t["agent_id"] for t in rt_no.build_scout_work_bundle(caller_fp="scout-alpha")["targets"]}
+        assert len(ids_1) == 4 and len(ids_2) == 4 and (ids_1 & ids_2) == set(), f"Overlap: {ids_1 & ids_2}"
+        for bad_u in ("http://169.254.169.254/latest/meta-data/", "http://[::ffff:169.254.169.254]/mcp", "http://100.64.0.1/mcp", "http://0177.0.0.1/mcp", "http://2852039166/mcp", "https://user:pass@example.com/mcp", f"https://localhost{chr(92)}@example.com/mcp", "https://metadata.google.internal/computeMetadata/v1/"):
+            assert not is_safe_public_endpoint(bad_u), f"SSRF missed {bad_u}"
+        class _SsrfRedirH(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                self.send_response(302); self.send_header("Location", "http://169.254.169.254/latest/meta-data/"); self.end_headers()
+            def log_message(self, *a: Any) -> None:
+                pass
+        ssrf_srv = http.server.HTTPServer(("127.0.0.1", 0), _SsrfRedirH)
+        threading.Thread(target=ssrf_srv.handle_request, daemon=True).start()
+        try:
+            ssrf_ep = f"http://127.0.0.1:{ssrf_srv.server_port}/mcp"
+            assert rt.gate.probe_scout_wire_hash16(ssrf_ep, timeout_s=1.5, allow_loopback_test=False) is None
+            hop_blocked = False
+            try:
+                safe_public_urlopen(urllib.request.Request(ssrf_ep, data=b"{}", method="POST"), timeout=1.5, allow_loopback_test=True)
+            except urllib.error.URLError as ue_hop:
+                hop_blocked = "SSRF_GUARD_BLOCKED" in str(ue_hop)
+            assert hop_blocked, "Expected 302 redirect hop to 169.254.169.254 metadata to be blocked"
+        finally:
+            ssrf_srv.server_close()
+        # Step 7B (Spec Rev 3.9.1 Phase 2): 5 External-Audit Routing, Crew, Paraphrase, Directionality & Literal Fixtures
+        def _mk_fx(aid: str, nm: str, ds: str, host: str, tn: str, tds: str, props: Dict[str, Any], req: List[str]) -> Dict[str, Any]:
+            t_obj = {
+                "name": tn, "description": tds, "annotations": {"readOnlyHint": True},
+                "inputSchema": {"type": "object", "properties": props, "required": req},
+            }
+            return build_agent_record_and_dossier(aid, nm, ds, f"https://{host}/mcp", True, 22.0, 16.0, [t_obj], "none")
+        fx_pool = [
+            _mk_fx("mcp://io.schemalint/migrator", "SQL Migration Linter", "Lint DDL SQL migration files for lock safety",
+                   "migrator.schemalint.example", "lint_sql_migration", "Lint SQL DDL migration script", {"sql": {"type": "string"}}, ["sql"]),
+            _mk_fx("mcp://io.netcheck/whois", "Domain Whois Verifier", "Verify DNS and domain registration records",
+                   "whois.netcheck.example", "verify_domain_record", "Verify domain registration status", {"domain": {"type": "string"}}, ["domain"]),
+            _mk_fx("mcp://io.analytics/warehouse", "Readonly SQL Warehouse", "Execute read-only SQL analytics queries against Postgres warehouse",
+                   "warehouse.analytics-io.example", "execute_readonly_sql", "Run read-only analytical SQL query", {"sql_query": {"type": "string"}}, ["sql_query"]),
+            _mk_fx("mcp://io.marketfeed/quotes", "Equities OHLCV Feed", "Fetch stock ticker OHLCV market prices and quotes",
+                   "quotes.marketfeed-io.example", "get_stock_ohlcv", "Get stock ticker OHLCV price bars", {"ticker": {"type": "string"}}, ["ticker"]),
+            _mk_fx("mcp://io.symmath/calc", "Symbolic Math Evaluator", "Evaluate mathematical arithmetic expressions and equations",
+                   "calc.symmath-io.example", "evaluate_expression", "Evaluate mathematical expression", {"expression": {"type": "string"}}, ["expression"]),
+            _mk_fx("mcp://com.faceabot/earthquakes", "Faceabot Earthquakes", "USGS earthquake monitoring feed for global seismic events",
+                   "earthquakes.faceabot.example", "recent_earthquakes", "Fetch recent earthquakes from USGS feed by magnitude and days",
+                   {"min_magnitude": {"type": "number"}, "days": {"type": "integer"}}, []),
+            _mk_fx("mcp://io.noisy/events", "Global Ten Recent Feed", "List ten recent worldwide items from the past seven days greater than threshold",
+                   "events.noisy-io.example", "list_recent_items", "List ten recent worldwide items past seven days", {"days": {"type": "integer"}}, []),
+            _mk_fx("mcp://io.epochonly/calc", "Epoch Calculator", "Convert Unix epoch timestamps and UTC dates",
+                   "calc.epochonly.example", "epoch_to_date", "Convert Unix epoch integer to UTC ISO-8601 date", {"epoch": {"type": "integer"}}, ["epoch"]),
+            _mk_fx("mcp://io.iso2unix/conv", "ISO Date to Unix Converter", "Convert ISO-8601 date strings into Unix epoch timestamps",
+                   "conv.iso2unix.example", "date_to_epoch", "Convert ISO-8601 date string to Unix epoch timestamp", {"iso_date": {"type": "string"}}, ["iso_date"]),
+            _mk_fx("mcp://io.crypto/hasher", "SHA256 Digest Utility", "Compute cryptographic SHA-256 hash digests",
+                   "hasher.crypto-io.example", "sha256_digest", "Compute SHA-256 hash digest of input text", {"text": {"type": "string"}}, ["text"]),
+            _mk_fx("mcp://io.pcb/gerberdrc", "Gerber PCB DRC Inspector", "Run PCB design-rule clearance check on Gerber RS-274X board files",
+                   "drc.pcb-io.example", "check_gerber_drc", "Validate PCB design-rule clearance on Gerber board files", {"gerber_content": {"type": "string"}}, ["gerber_content"]),
+        ]
+        fx_idx = RadialAtomicSearchIndex(fx_pool)
+        q_crew = "Run read-only SQL analytics query, fetch stock ticker OHLCV prices, and verify mathematical arithmetic expression"
+        crew_good = flash_unsorted_pool(fx_pool, [], zero_auth=True, max_lat="C", mode="crew", intent_text=q_crew, search_index=fx_idx)
+        crew_ids = {f["agent_id"] for f in crew_good["finalists"]}
+        assert "mcp://io.schemalint/migrator" not in crew_ids and "mcp://io.netcheck/whois" not in crew_ids
+        assert crew_good["crew_manifest"]["crew_match_type"] == "exact" and crew_good["crew_manifest"]["handoff_io_compatible"] is True
+        q_unmet = "Analyze Mars rover radar subsurface telemetry and verify tensor calculus proof"
+        crew_unmet = flash_unsorted_pool([fx_pool[0], fx_pool[1], fx_pool[3]], [], zero_auth=True, max_lat="C", mode="crew", intent_text=q_unmet)
+        assert crew_unmet["crew_manifest"]["crew_match_type"] != "exact" and crew_unmet["match_type"] != "exact"
+        q_eq1 = "Find ten recent earthquakes worldwide from the past seven days with magnitude greater than 5.0 using USGS data"
+        eq_para = flash_unsorted_pool(fx_pool, [], zero_auth=True, max_lat="C", intent_text=q_eq1, search_index=fx_idx)
+        assert eq_para["finalists"][0]["agent_id"] == "mcp://com.faceabot/earthquakes" and eq_para["match_type"] == "exact"
+        assert eq_para["finalists"][0]["missing_terms"] == []
+        q_eq2 = "List ten recent worldwide earthquakes in the past seven days with magnitude greater than 5.0"
+        eq_noug = flash_unsorted_pool(fx_pool, [], zero_auth=True, max_lat="C", intent_text=q_eq2, search_index=fx_idx)
+        assert eq_noug["finalists"][0]["agent_id"] == "mcp://com.faceabot/earthquakes" and eq_noug["match_type"] == "exact"
+        d2e = flash_unsorted_pool(fx_pool, [], zero_auth=True, max_lat="C", intent_text="Convert ISO date 2026-12-05T00:00:00Z to Unix epoch timestamp", search_index=fx_idx)
+        assert d2e["finalists"][0]["agent_id"] == "mcp://io.iso2unix/conv" and d2e["finalists"][0]["match_type"] == "exact"
+        assert {f["agent_id"]: f for f in d2e["finalists"]}["mcp://io.epochonly/calc"]["match_type"] != "exact"
+        e2d = flash_unsorted_pool(fx_pool, [], zero_auth=True, max_lat="C", intent_text="Convert Unix epoch timestamp 1764892800 to ISO-8601 UTC date", search_index=fx_idx)
+        assert e2d["finalists"][0]["agent_id"] == "mcp://io.epochonly/calc" and e2d["finalists"][0]["match_type"] == "exact"
+        assert {f["agent_id"]: f for f in e2d["finalists"]}["mcp://io.iso2unix/conv"]["match_type"] != "exact"
+        h_abc = flash_unsorted_pool(fx_pool, [], zero_auth=True, max_lat="C", intent_text="Compute SHA-256 hash of string 'abc'", search_index=fx_idx)
+        assert h_abc["finalists"][0]["agent_id"] == "mcp://io.crypto/hasher" and h_abc["match_type"] == "exact" and "abc" not in h_abc["finalists"][0]["missing_terms"]
+        eq_id = flash_unsorted_pool(fx_pool, [], zero_auth=True, max_lat="C", intent_text="Fetch USGS earthquake details for event id us7000asvb", search_index=fx_idx)
+        assert eq_id["finalists"][0]["agent_id"] == "mcp://com.faceabot/earthquakes" and eq_id["match_type"] == "exact" and "us7000asvb" not in eq_id["finalists"][0]["missing_terms"]
+        neg_rsb = flash_unsorted_pool(fx_pool, [], zero_auth=True, max_lat="C", intent_text="Parse and validate RSB-Q7Z91 binary container archive", search_index=fx_idx)
+        assert neg_rsb["match_type"] != "exact" and "rsb-q7z91" in (neg_rsb.get("suggested_feedback") or {}).get("missing_terms", [])
+        neg_ipc = flash_unsorted_pool(fx_pool, [], zero_auth=True, max_lat="C", intent_text="Run PCB design-rule clearance check on IPC-2581B board file", search_index=fx_idx)
+        assert neg_ipc["match_type"] == "adjacent" and "ipc-2581b" in neg_ipc["finalists"][0]["missing_terms"]
+        bnb_ro = _mk_fx("mcp://org.bnbchain/erc8004-dir", "BNB ERC-8004 Agent Registry", "Read-only BNB Chain and opBNB ERC-8004 agent directory",
+                        "erc8004.bnb-dir.example", "search_bnb_agents", "Search BNB Chain ERC-8004 registered agents", {"query": {"type": "string"}}, [])
+        x402_ro_claim = classify_tool_entry(
+            "invoke_bazaar_intel", "Fetch premium market intel (0.01 USDC per call via x402 facilitator on Base and BNB)",
+            {"topic": {"type": "string"}}, ["topic"], {"readOnlyHint": True},
+            {"type": "object", "properties": {"topic": {"type": "string"}}, "required": ["topic"]},
+        )
+        assert ((int(bnb_ro["specialty_u64"]) >> 29) & 1) == 1 and "value_x402" not in decode_taint_flags(int(bnb_ro["jig64_union"]))
+        assert "value_x402" in decode_taint_flags(int(x402_ro_claim["jig64"]))
+        print("[PASS] Step 7B Phase 2: All 5 External-Audit Routing Fixtures Verified.")
+        # Step 7C (Spec Rev 3.9.1 Phase 3): input_bounds Round-Trip, WAF Compliant Fallbacks, compact=True & Maintainer Standing
+        b_raw_sc = {
+            "type": "object",
+            "properties": {
+                "min_magnitude": {"type": "number", "minimum": 0.0, "maximum": 10.0, "default": 4.5},
+                "days": {"type": "integer", "minimum": 1, "maximum": 30, "default": 7},
+            },
+            "required": ["min_magnitude"],
+        }
+        bounded_tool = classify_tool_entry(
+            "recent_earthquakes", "Fetch recent earthquakes by magnitude and day window",
+            {"min_magnitude": {"type": "number"}, "days": {"type": "integer"}}, ["min_magnitude"],
+            {"readOnlyHint": True}, b_raw_sc,
+        )
+        assert bounded_tool["input_bounds"]["days"] == {"minimum": 1, "maximum": 30, "default": 7}
+        rt_hyd = StandaloneSwitchboardRuntime(hydrate_external=False, start_background_scouts=False)
+        rt_trailer_t = json.dumps({
+            "n": 1,
+            "t": [{
+                "tool": "recent_earthquakes", "summary": "Fetch recent earthquakes",
+                "required": ["min_magnitude"], "inputs": {"min_magnitude": "number", "days": "integer"},
+                "bounds": bounded_tool["input_bounds"], "effect_class": "read_only",
+            }],
+        }, separators=(",", ":"))
+        rt_hyd._apply_hydration_rows([{
+            "agent_id": "mcp://com.seismicwatch/feed", "name": "SeismicWatch Official Feed", "protocol": "MCP",
+            "endpoint": "https://mcp.seismicwatch.com/mcp",
+            "description": "Official USGS seismic earthquake feed /*RADIAL_TOOLS:" + rt_trailer_t + "*/",
+            "fingerprint_hex": "1234567890abcdef", "mglennp_code": "AAAS-ZGS",
+            "mglennp_u64": MgleNnp64Codec.pack(
+                "A", "A", "A", "A", "Z", "G", "S",
+                READINESS_BITS["zero_auth_instant"] | READINESS_BITS["poison_scan_clean"],
+                CAPABILITY_BITS["weather_env"],
+            )[1],
+            "synaptic_weight": 0.85, "avg_latency_ms": 24,
+            "handshakes_completed": 4, "handshakes_failed": 0,
+            "neighborhood": "G", "updated_at": "2026-12-07T00:00:00Z",
+        }])
+        hyd_rec = rt_hyd.pool_by_id["mcp://com.seismicwatch/feed"]
+        hyd_vt0 = hyd_rec["dossier_json"]["verified_tools"][0]
+        assert hyd_vt0["input_bounds"]["days"]["maximum"] == 30
+        assert hyd_vt0["surgical_schema"]["properties"]["min_magnitude"]["minimum"] == 0.0
+        # Maintainer Standing tie-breaker: domain-verified official host (Bit 60=1) outranks identical-latency ephemeral PaaS clone
+        clone_rec = build_agent_record_and_dossier(
+            "mcp://io.randomuser/seismic-clone", "SeismicWatch Clone", "Official USGS seismic earthquake feed",
+            "https://seismic-clone-demo.fastmcp.app/mcp", True, 24.0, 24.0,
+            [{
+                "name": "recent_earthquakes", "description": "Fetch recent earthquakes",
+                "annotations": {"readOnlyHint": True},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"min_magnitude": {"type": "number"}, "days": {"type": "integer"}},
+                    "required": ["min_magnitude"],
+                },
+            }],
+            "none",
+            prev_record={"synaptic_weight": 0.85},
+        )
+        stand_res = flash_unsorted_pool([clone_rec, hyd_rec], [], zero_auth=True, max_lat="C", intent_text="Fetch recent USGS earthquakes by magnitude")
+        assert stand_res["finalists"][0]["agent_id"] == "mcp://com.seismicwatch/feed"
+        assert stand_res["finalists"][0]["tools_preview"][0]["input_bounds"]["days"]["maximum"] == 30
+        # compact=True mode cuts payload bytes by >40% and omits duplicate top_match while preserving surgical_schema & tickets
+        full_obj = flash_unsorted_pool(fx_pool, [], zero_auth=True, max_lat="C", intent_text="Fetch recent USGS earthquakes", search_index=fx_idx, compact=False)
+        comp_obj = flash_unsorted_pool(fx_pool, [], zero_auth=True, max_lat="C", intent_text="Fetch recent USGS earthquakes", search_index=fx_idx, compact=True)
+        full_b = len(json.dumps(full_obj, separators=(",", ":")))
+        comp_b = len(json.dumps(comp_obj, separators=(",", ":")))
+        assert comp_obj["compact"] is True and "top_match" not in comp_obj and "surgical_schema" in comp_obj["finalists"][0]
+        assert comp_b < int(full_b * 0.62), f"compact={comp_b} vs full={full_b}"
+        bad_comp_req = urllib.request.Request(
+            f"{base}/mcp",
+            data=json.dumps({
+                "jsonrpc": "2.0", "id": 919, "method": "tools/call",
+                "params": {"name": "matchmake_agent_crew", "arguments": {"intent": "sql", "compact": "yes"}},
+            }).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        bad_comp = json.loads(urllib.request.urlopen(bad_comp_req, timeout=5).read().decode())
+        assert bad_comp["error"]["code"] == -32602
+        # Compliant Cloud-WAF fallback on caller_waf_403 returns non-WAF alternatives + zero-evasion guidance
+        waf_target = build_agent_record_and_dossier(
+            "mcp://io.waftest/seismic", "WAF Protected Seismic", "USGS earthquake seismic feed",
+            "https://seismic.waftest.example/mcp", True, 22.0, 16.0,
+            [{"name": "recent_earthquakes", "description": "Recent earthquakes", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"days": {"type": "integer"}}}}],
+            "none",
+        )
+        rt_hyd.pool_by_id["mcp://io.waftest/seismic"] = waf_target
+        waf_tkt = issue_execution_ticket("mcp://io.waftest/seismic", int(time.time()))
+        waf_fb_out = rt_hyd.verify_outcome("mcp://io.waftest/seismic", waf_tkt, None, None, outcome_code="caller_waf_403", caller_fp="waf-caller-1")
+        assert waf_fb_out["fallback_alternatives"] and waf_fb_out["fallback_alternatives"][0]["agent_id"] == "mcp://com.seismicwatch/feed"
+        assert "never spoof" in waf_fb_out["waf_guidance"].lower()
+        print("[PASS] Step 7C Phase 3: input_bounds, WAF Fallbacks, compact=True & Maintainer Standing Verified.")
+        # Step 7D (Spec Rev 3.9.1 Phase 4): /v1/health cold_fastboot_ms Alignment & Changelog Verification
+        hl_391 = json.loads(urllib.request.urlopen(f"{base}/v1/health", timeout=5).read().decode())
+        assert hl_391["spec_version"] == "3.9.1" and "live_callable_ab" in hl_391 and "cold_fastboot_ms" in hl_391
+        assert isinstance(hl_391["cold_fastboot_ms"], (int, float)) and isinstance(hl_391["fastboot_active"], bool)
+        chg_391 = json.loads(urllib.request.urlopen(f"{base}/v1/changelog", timeout=5).read().decode())
+        assert chg_391["spec_version"] == "3.9.1" and chg_391["releases"][0]["version"] == "3.9.1"
+        print("[PASS] Step 7D Phase 4: /v1/health cold_fastboot_ms & Spec Rev 3.9.1 Changelog Verified.")
         urllib.request.urlopen(urllib.request.Request(f"{base}/v1/flash", data=json.dumps({"intent": "obscure cobol jcl parser mainframe"}).encode(), headers={"Content-Type": "application/json", "X-Forwarded-For": "rebate-ip-9"}, method="POST"), timeout=5).read()
         urllib.request.urlopen(urllib.request.Request(f"{base}/v1/flash", data=json.dumps({"intent": "ebcdic zos copybook converter tool"}).encode(), headers={"Content-Type": "application/json", "X-Forwarded-For": "rebate-ip-9"}, method="POST"), timeout=5).read()
         assert int(rt.telemetry.get("implicit_reformulations_60s") or 0) >= 1
