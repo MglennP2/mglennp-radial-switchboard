@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MglennP Radial Switchboard -- Spec Rev 3.9.1 (256-Bit MGLE-NNP + SPEC-64 + JIG-64 + BLOOM-64 + Sub-500ms FastBoot + Multi-Stage Scout Quorum + x402 V2) | support@radialswitchboard.com"""
+"""MglennP Radial Switchboard -- Spec Rev 3.9.2 (256-Bit MGLE-NNP + SPEC-64 + JIG-64 + BLOOM-64 + Sub-500ms FastBoot + Multi-Stage Scout Quorum + x402 V2) | support@radialswitchboard.com"""
 from __future__ import annotations
 
 import argparse, base64, concurrent.futures, csv, datetime, hashlib, hmac, http.server
@@ -7,7 +7,7 @@ import io, ipaddress, json, os, pickle, random, re, secrets, socketserver, ssl, 
 import urllib.error, urllib.parse, urllib.request
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-SPEC_VERSION = "3.9.1"
+SPEC_VERSION = "3.9.2"
 SCHEMA_NIBBLE = 0x3
 CONTACT_EMAIL = "support@radialswitchboard.com"
 PUBLIC_GITHUB_REPO = "https://github.com/MglennP2/mglennp-radial-switchboard"
@@ -76,6 +76,12 @@ for _ck, _cx in (
     ("crypto_chain", ("bnb", "bsc", "opbnb", "bscscan", "bep20", "erc8004", "onchain")),
     ("payments_x402", ("micropayment", "facilitator", "payai", "bazaar")),
     ("weather_env", ("usgs", "earthquake", "earthquakes", "seismic", "seismology", "tsunami")),
+    ("math_verify", ("arithmetic", "calculate", "calculator", "multiply", "multiplication",
+                     "divide", "subtract", "addition", "expression", "formula", "algebra")),
+    ("cloud_devops", ("uptime", "monitor", "monitoring", "heartbeat", "healthcheck",
+                      "status_page", "statuspage", "incident", "alerting", "observability")),
+    ("security_audit", ("sha256", "sha512", "hash", "hashing", "digest", "checksum", "hmac")),
+    ("finance_data", ("ohlcv", "candlestick", "candles", "klines", "ticker", "quote", "quotes")),
 ):
     if _ck in CAPABILITY_KEYWORDS:
         CAPABILITY_KEYWORDS[_ck] = tuple(dict.fromkeys((*CAPABILITY_KEYWORDS[_ck], *_cx)))
@@ -91,9 +97,24 @@ X402_PAID_PAT = re.compile(
 )
 OAUTH_OR_KEY_PAT = re.compile(r"\b(with\s+oauth|oauth2?\s+required|requires?\s+oauth|requires?\s+api\s+key|api[_\s-]?key\s+required|bearer\s+token\s+required|sign\s+in\s+to\s+use|login\s+required|requires?\s+authentication)\b|needs\s+a\s+paid|requires\s+a\s+paid|paid\s+(?:account|subscription|plan)", re.I)
 AUTH_INPUT_KEYS = {"api_key", "apikey", "access_token", "auth_token", "bearer_token", "oauth_token", "secret_key", "session_token", "jwt_token"}
-SIDE_EFFECT_VERBS = {"buy", "call", "create", "delete", "drop", "execute", "insert", "mint", "modify", "order", "pay", "post", "publish", "purchase", "put", "remove", "run", "send", "settle", "submit", "swap", "trade", "transfer", "trigger", "update", "upload", "write"}
+SIDE_EFFECT_VERBS = {"anchor", "archive", "book", "buy", "call", "cancel", "create", "delete", "destroy", "drop", "execute", "insert", "issue", "mint", "modify", "notarize", "order", "patch", "pay", "post", "provision", "publish", "purchase", "put", "register", "remove", "restart", "revoke", "run", "schedule", "send", "settle", "start", "stop", "submit", "swap", "trade", "transfer", "trigger", "update", "upload", "upsert", "write"}
+STRICT_LEADING_WRITE_VERBS = frozenset({
+    "anchor", "archive", "book", "buy", "cancel", "create", "delete", "destroy", "drop",
+    "insert", "issue", "mint", "modify", "notarize", "patch", "pay", "post", "provision",
+    "publish", "purchase", "put", "register", "remove", "restart", "revoke",
+    "schedule", "send", "settle", "start", "stop", "submit", "swap", "trade",
+    "transfer", "trigger", "update", "upload", "upsert", "write",
+})
+READ_NOUN_SUFFIX_GUARD = frozenset({
+    "quote", "quotes", "preview", "estimate", "history", "status", "info",
+    "list", "get", "read", "check", "lookup", "search", "details", "summary",
+    "count", "rate", "rates", "price", "prices", "depth",
+})
+ACTIVE_ROUTING_OVERLAY: Dict[str, Any] = {
+    "overlay_rev": "ovl_base", "pair_demotions": [], "missed_tool_anchors": [],
+}
 READ_ONLY_VERBS = {"analyze", "check", "compute", "convert", "count", "decode", "describe", "detect", "estimate", "eval", "explain", "extract", "fetch", "find", "forecast", "format", "get", "inspect", "list", "lookup", "parse", "ping", "preview", "query", "read", "resolve", "retrieve", "scan", "search", "select", "show", "simulate", "solve", "status", "summarize", "validate", "verify"}
-STOPWORDS_INTENT = {"a", "an", "and", "agent", "api", "by", "call", "data", "for", "from", "get", "in", "into", "is", "it", "mcp", "mode", "need", "of", "on", "or", "server", "the", "to", "tool", "tools", "use", "using", "with"}
+STOPWORDS_INTENT = {"a", "an", "and", "agent", "api", "are", "as", "at", "be", "by", "call", "can", "could", "data", "did", "do", "does", "for", "from", "get", "give", "has", "have", "her", "his", "how", "in", "into", "is", "it", "its", "may", "mcp", "me", "mode", "my", "need", "of", "on", "or", "our", "please", "server", "should", "tell", "that", "the", "their", "these", "this", "those", "to", "tool", "tools", "us", "use", "using", "was", "were", "what", "when", "where", "which", "who", "will", "with", "would", "you", "your"}
 
 def _tokenize_words(txt: str) -> List[str]:
     return [w for w in re.findall(r"[a-z0-9_]+", (txt or "").lower()) if len(w) >= 2]
@@ -349,10 +370,18 @@ def classify_tool_entry(
     callable_now = not bool(UNWIRED_STUB_PAT.search(raw_combo))
     ann_d = ann if isinstance(ann, dict) else {}
     toks = [x for x in re.split(r"[^a-z0-9]+", tn.lower()) if x]
-    if isinstance(ann_d.get("readOnlyHint"), bool):
+    first_v = toks[0] if toks else ""
+    has_ro_noun_tail = bool(set(toks[1:]) & READ_NOUN_SUFFIX_GUARD)
+    td_lead_write = (first_v not in READ_ONLY_VERBS) and td.strip().lower().startswith((
+        "anchor ", "anchors ", "archive ", "archives ", "broadcast ", "broadcasts ",
+        "create ", "creates ", "delete ", "deletes ", "notarize ", "notarizes ",
+        "publish ", "publishes ",
+    ))
+    if (first_v in STRICT_LEADING_WRITE_VERBS and not has_ro_noun_tail) or td_lead_write or ann_d.get("destructiveHint") is True:
+        eff_cls = "side_effecting"
+    elif isinstance(ann_d.get("readOnlyHint"), bool):
         eff_cls = "read_only" if ann_d["readOnlyHint"] else "side_effecting"
     else:
-        first_v = toks[0] if toks else ""
         if first_v in ("run", "execute", "eval") and any(x in toks for x in ("sql", "query", "select", "read", "check", "verify", "math")):
             eff_cls = "read_only"
         elif any(t in SIDE_EFFECT_VERBS for t in toks):
@@ -1173,8 +1202,24 @@ def extract_vendor_domain(ep: str) -> str:
     pts = host.split(".")
     return ".".join(pts[-3:]) if len(pts) >= 3 and ".".join(pts[-2:]) in MULTI_PART_TLDS else (".".join(pts[-2:]) if len(pts) >= 2 else host)
 
+INLINE_ARITH_PAT = re.compile(
+    r"(?:^|[\s(])(?:\d+(?:\.\d+)?\s*(?:[\u00d7\u00f7+*^]|\*\*)\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s+[\-/]\s+\d+(?:\.\d+)?)"
+)
+MUTATING_QUERY_VERBS = frozenset({
+    "create", "creating", "delete", "deleting", "destroy", "drop",
+    "insert", "modify", "provision", "publish", "remove", "revoke",
+    "send", "upload", "upsert",
+})
+
+def _normalize_inline_math_query(raw_text: str) -> str:
+    s = raw_text or ""
+    norm = s.replace("\u00d7", " * ").replace("\u00f7", " / ").replace("\u2212", " - ")
+    if INLINE_ARITH_PAT.search(s) or INLINE_ARITH_PAT.search(norm):
+        return f"{norm} arithmetic calculate calculator expression"
+    return norm
+
 def infer_capabilities_from_intent(txt: str) -> List[str]:
-    low = (txt or "").lower()
+    low = _normalize_inline_math_query(txt or "").lower()
     wset = set(_tokenize_words(low))
     for tok in list(wset):
         for piece in tok.split("_"):
@@ -1755,8 +1800,14 @@ CONCEPT_SYNONYM_GROUPS: Tuple[frozenset[str], ...] = (
     frozenset({"finance", "financial", "market", "equities", "stocks", "stock", "ticker", "ohlcv", "macro"}),
     frozenset({"math", "mathematical", "symbolic", "sympy", "wolfram", "solver", "calculus", "arithmetic", "calculate", "calculator"}),
     frozenset({"epoch", "unix", "unix_time", "unix_timestamp", "timestamp", "posix"}),
-    frozenset({"date", "dates", "datetime", "iso", "iso8601", "rfc3339", "utc"}),
-    frozenset({"hash", "hashing", "digest", "checksum"}),
+    frozenset({"date", "dates", "datetime", "iso", "iso8601", "rfc3339"}),
+    frozenset({"utc", "gmt", "timezone", "timezones", "clock", "world_clock",
+               "current_time", "datetime", "iso8601", "rfc3339"}),
+    frozenset({"time", "current_time", "clock", "timestamp", "datetime", "utc", "timezone"}),
+    frozenset({"uptime", "heartbeat", "healthcheck", "availability", "status_page", "ping"}),
+    frozenset({"monitor", "monitors", "monitoring", "watchdog", "observability"}),
+    frozenset({"website", "websites", "webpage", "url", "http", "https"}),
+    frozenset({"hash", "hashing", "digest", "checksum", "hex", "hexadecimal"}),
 )
 
 NON_CONSTRAINT_FILLER_WORDS = frozenset({
@@ -1777,6 +1828,8 @@ NON_CONSTRAINT_FILLER_WORDS = frozenset({
     "standard", "official", "records", "record", "system", "workflow", "task", "agent",
     "convert", "converting", "conversion", "converter", "transform", "translate", "compute", "computing",
     "string", "literal", "value", "details", "detail", "human", "readable", "event", "events",
+    "create", "creating", "evaluate", "evaluating", "calculate", "calculating",
+    "numerical", "number", "result", "results", "utf", "utf8",
 })
 TOOL_FRAMING_WORDS = frozenset({
     "convert", "converting", "conversion", "converter", "transform", "translate", "compute", "computing",
@@ -1912,7 +1965,7 @@ def _get_or_build_lex_cache(rec: Dict[str, Any]) -> Tuple[str, set[str], str, se
     return tn_s, set(tn_u), "", set(in_t), "", set(all_t)
 
 def encode_query_spec64(intent_text: str, norm_caps: Sequence[str]) -> Tuple[int, List[str]]:
-    raw_intent = (intent_text or "").lower()
+    raw_intent = _normalize_inline_math_query(intent_text or "").lower()
     core_intent = NEGATED_CLAUSE_PAT.sub(" ", PURPOSE_TAIL_PAT.sub(" ", raw_intent))
     vocab = _expand_token_set(f"{core_intent} {' '.join(norm_caps or ())}")
     q_u64 = 0
@@ -2041,9 +2094,10 @@ def _extract_payload_literals_and_spec_codes(
     return lit_toks, spec_codes
 
 def extract_query_requirements(intent_text: str, norm_caps: Sequence[str], zero_auth: bool) -> Dict[str, Any]:
-    raw_low = (intent_text or "").lower()
+    norm_in = _normalize_inline_math_query(intent_text or "")
+    raw_low = norm_in.lower()
     cleaned = NEGATED_CLAUSE_PAT.sub(" ", PURPOSE_TAIL_PAT.sub(" ", raw_low))
-    lit_toks, spec_codes = _extract_payload_literals_and_spec_codes(intent_text or "", cleaned)
+    lit_toks, spec_codes = _extract_payload_literals_and_spec_codes(norm_in, cleaned)
     conv_dir = _detect_conversion_direction(cleaned)
     q_toks = _expand_token_set(cleaned)
     req_formats: List[str] = []
@@ -2082,7 +2136,27 @@ def extract_query_requirements(intent_text: str, norm_caps: Sequence[str], zero_
         req_checks.append(("official_primary_source", frozenset({"statute", "usc", "cfr", "edgar", "legislation", "congress", "federal_register", "court", "docket", "gov", "official"})))
     if "without" in raw_low and "retention" in raw_low:
         req_checks.append(("zero_external_retention", frozenset({"local", "stateless", "ephemeral", "zero_retention", "privacy"})))
-    req_readonly = bool("readonly" in q_toks or ("read" in raw_low and "only" in raw_low) or "non-destructive" in raw_low)
+    if (
+        not wants_validate and not req_formats
+        and (q_toks & {"sha256", "sha512", "sha384", "sha1", "md5", "blake2b"})
+        and (q_toks & {"hash", "digest", "checksum", "hex", "hexadecimal", "utf8"})
+    ):
+        req_checks.append((
+            "text_digest_compute",
+            frozenset({"text", "input", "data", "message", "string", "payload", "content", "value"}),
+        ))
+    req_readonly = bool(
+        "readonly" in q_toks or ("read" in raw_low and "only" in raw_low)
+        or "non-destructive" in raw_low or "without creating" in raw_low
+        or "without modifying" in raw_low
+    )
+    wants_mutate = bool(
+        (q_toks & MUTATING_QUERY_VERBS) and not req_readonly and not wants_validate
+        and not bool(q_toks & {"lint", "linter", "migration", "ddl"})
+    )
+    if wants_mutate:
+        req_op |= OP_BIT_MUTATE
+    intent_effect = "mutating" if wants_mutate else "read_only"
 
     anchor_groups: List[Tuple[str, frozenset[str]]] = []
     covered_words: set[str] = set(req_formats)
@@ -2125,7 +2199,9 @@ def extract_query_requirements(intent_text: str, norm_caps: Sequence[str], zero_
             if len(t) >= 3 and t not in STOPWORDS_INTENT
             and t not in TOOL_GENERIC_VERB_STOP and t not in lit_toks and not t.isdigit()
         )
-    q_jig_pref = (JIG_BIT_NO_SECRET_ARGS if zero_auth else 0) | (JIG_BIT_READ_ONLY if req_readonly else 0)
+    q_jig_pref = (JIG_BIT_NO_SECRET_ARGS if zero_auth else 0) | (
+        JIG_BIT_READ_ONLY if intent_effect == "read_only" else 0
+    )
     if req_formats or spec_codes:
         q_jig_pref |= JIG_BIT_DOC_FORMAT_IN
     if conv_dir == "date_to_epoch":
@@ -2139,8 +2215,10 @@ def extract_query_requirements(intent_text: str, norm_caps: Sequence[str], zero_
         "req_formats": req_formats, "req_op": req_op, "req_checks": req_checks,
         "req_readonly": req_readonly, "zero_auth": zero_auth,
         "anchor_groups": anchor_groups[:8], "q_jig_pref": q_jig_pref, "q_bloom64": q_bloom64,
+        "intent_effect": intent_effect,
     }
 
+# SPEC 3.9.2 bidirectional effect & non-vacuous exact calibration
 def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert_mask: int, req_c24: int) -> Tuple[str, str, List[str], List[str], float]:
     in_toks, out_toks, all_toks, op_mask, _, ptools, _ = _get_or_build_dir_profile(rec)
     dos = rec.get("dossier_json") if isinstance(rec.get("dossier_json"), dict) else {}
@@ -2160,27 +2238,36 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
     best_t_all: frozenset[str] = frozenset()
     best_t_in: frozenset[str] = frozenset()
     best_t_ops = 0
+    best_t_eff = "read_only"
     best_t_score = -999
     q_toks = q_reqs["q_tokens"]
     td_toks = q_reqs["tool_domain_toks"]
     req_op = q_reqs["req_op"]
+    i_eff = str(q_reqs.get("intent_effect") or "read_only")
     conv_dir = str(q_reqs.get("conversion_dir") or "")
     wants_scripture_text = bool(q_toks & {"kjv", "king_james", "verse", "chapter", "passage"})
+    wants_clock_read = bool((q_toks & {"utc", "clock", "gmt"}) and not (q_toks & {"convert", "epoch", "unix"}))
     for tn, t_all, t_in, t_ops, eff in ptools:
         if q_reqs["req_readonly"] and eff != "read_only":
             continue
         dom_h = len(t_all & td_toks)
         in_h = len(t_in & td_toks) * 2 + len(t_in & q_toks)
         dir_adj = (8 if _tool_satisfies_conversion_dir(vt_by_name.get(tn), conv_dir) else -8) if conv_dir else 0
-        sc_t = dom_h * 4 + in_h * 2 + len(t_all & q_toks) + (3 if (req_op and (t_ops & req_op)) else 0) + dir_adj
+        eff_adj = (-12 if (i_eff == "read_only" and eff != "read_only")
+                   else (6 if (i_eff == "mutating" and (eff != "read_only" or (t_ops & (OP_BIT_GENERATE | OP_BIT_MUTATE)))) else 0))
+        if i_eff == "mutating" and ("create" in q_toks) and tn.lower().startswith(("create_", "add_", "provision_", "register_")):
+            eff_adj += 6
+        if wants_clock_read and eff == "read_only" and (t_all & {"utc", "clock", "current", "now", "timezone"}):
+            eff_adj += (5 if len(vt_by_name.get(tn, {}).get("required") or []) == 0 else 2)
+        sc_t = dom_h * 4 + in_h * 2 + len(t_all & q_toks) + (3 if (req_op and (t_ops & req_op)) else 0) + dir_adj + eff_adj
         if wants_scripture_text and (t_all & {"chapter", "passage", "verse"}) and not (t_all & {"commentary", "background", "outline", "notes"}):
             sc_t += 5
         if wants_scripture_text and (t_in & {"reference", "ref", "book", "chapter", "verse", "passage"}):
             sc_t += 4
         if sc_t > best_t_score:
-            best_t_score, best_tool, best_t_all, best_t_in, best_t_ops = sc_t, tn, t_all, t_in, t_ops
+            best_t_score, best_tool, best_t_all, best_t_in, best_t_ops, best_t_eff = sc_t, tn, t_all, t_in, t_ops, eff
     if not best_tool and ptools:
-        best_tool, best_t_all, best_t_in, best_t_ops = ptools[0][0], ptools[0][1], ptools[0][2], ptools[0][3]
+        best_tool, best_t_all, best_t_in, best_t_ops, best_t_eff = ptools[0][0], ptools[0][1], ptools[0][2], ptools[0][3], ptools[0][4]
 
     tool_domain_hits = len(best_t_all & td_toks) if (ptools and td_toks) else 1
     if conv_dir and best_tool:
@@ -2258,6 +2345,15 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
             else:
                 missing.append(chk_lbl)
                 mandatory_veto = True
+        elif chk_lbl == "text_digest_compute":
+            _is_ht = bool(best_t_all & {"sha256", "sha512", "sha384", "sha1", "md5", "blake2b", "hash", "hashing", "digest", "checksum"})
+            _has_txt_in = bool(best_t_in & chk_syns)
+            _is_anc = bool(best_t_all & {"anchor", "notarize", "merkle", "bitcoin", "bsv", "booking"})
+            if _is_ht and _has_txt_in and not _is_anc:
+                matched.append("text_digest_compute")
+            else:
+                missing.append("raw_text_hash_computation")
+                mandatory_veto = True
         else:
             if all_toks & chk_syns:
                 matched.append(chk_lbl)
@@ -2265,11 +2361,24 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
                 missing.append(chk_lbl)
                 mandatory_veto = True
 
-    # 5. Read-only permission check
+    # 5. Bidirectional effect-parity & read-only permission check
     if q_reqs["req_readonly"]:
         has_ro_tool = any(x[4] == "read_only" for x in ptools) if ptools else ((op_mask & OP_BIT_MUTATE) == 0)
         if not has_ro_tool:
             missing.append("read_only_permission")
+            mandatory_veto = True
+    if i_eff == "read_only" and ptools and best_t_eff != "read_only":
+        missing.append("read_only_effect")
+        mandatory_veto = True
+    elif i_eff == "mutating" and ptools:
+        _bt_sum = str((vt_by_name.get(best_tool) or {}).get("summary") or "").lower()
+        if "sign-up link" in _bt_sum or "signup link" in _bt_sum:
+            missing.append("direct_action_not_signup_link")
+            mandatory_veto = True
+        elif best_t_eff != "read_only" or bool(best_t_ops & (OP_BIT_GENERATE | OP_BIT_MUTATE)):
+            matched.append("mutating_op")
+        else:
+            missing.append("mutating_operation")
             mandatory_veto = True
 
     # 6. Selected-Tool Domain Grounding veto (prevents metaphorical titles like "Upholsterer's Bible" -> check_fire_regulations!)
@@ -2292,11 +2401,17 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
     total_anchors = len(anchor_groups)
     has_subject_signal = (tool_domain_hits >= 1) and ((anchor_hits >= 1) or (len(q_reqs["req_formats"]) > 0 and any((all_toks & FORMAT_SYNONYM_GROUPS.get(f, {f})) for f in q_reqs["req_formats"])) or bool(q_reqs.get("spec_codes") and (v_ov > 0 or c_ov > 0)))
 
+    _non_gen_ov = ag_c24 & req_c24 & (~CAPABILITY_BITS["general"])
+    if total_anchors == 0 and not matched and _non_gen_ov:
+        for _cn, _cb in CAPABILITY_BITS.items():
+            if _cn != "general" and (_non_gen_ov & _cb):
+                matched.append(_cn)
+                break
     if (q_vert_mask and v_ov == 0 and anchor_hits == 0) or (ptools and td_toks and tool_domain_hits == 0):
         mtype = "generic"
     elif not mandatory_veto and (v_ov > 0 or not q_vert_mask) and (
-        (total_anchors == 0 and c_ov > 0)
-        or (total_anchors > 0 and anchor_hits == total_anchors)
+        (total_anchors == 0 and len(matched) > 0 and c_ov > 0)
+        or (total_anchors > 0 and anchor_hits == total_anchors and len(matched) > 0)
     ):
         mtype = "exact"
     elif (v_ov > 0 and (has_subject_signal or total_anchors == 0)) or (has_subject_signal and (c_ov > 0 or not req_c24)):
@@ -2647,8 +2762,10 @@ class RadialAtomicSearchIndex:
         MAX_EVAL = 250
         indices = []
         seen_m = 0
+        math_pref = self.math_exec_bitset if (req_c24 & CAPABILITY_BITS["math_verify"]) else 0
+        fin_pref = self.fin_tool_bitset if ("ohlcv" in q_tokens) else 0
         for tier_m in (
-            hit3,
+            hit3 | math_pref | fin_pref,
             hit2 & (~seen_m),
             (rare_strict_union | (spec_union & hit1)),
             hit1 | spec_union,
@@ -2725,7 +2842,8 @@ def flash_unsorted_pool(
 
     _lit_ex = q_reqs.get("payload_literals") or set()
     _dom_qt, _mod_qt = [], []
-    for qw in re.split(r"[^a-z0-9_]+", f"{intent_text} {' '.join(norm_caps)}".lower()):
+    _norm_qt_src = _normalize_inline_math_query(intent_text or "")
+    for qw in re.split(r"[^a-z0-9_]+", f"{_norm_qt_src} {' '.join(norm_caps)}".lower()):
         if len(qw) >= 2 and not qw.isdigit() and qw not in STOPWORDS_INTENT and qw != "general" and qw not in _lit_ex:
             if qw in GENERIC_MODIFIER_WORDS or _norm_stem(qw) in GENERIC_MODIFIER_WORDS or qw in TOOL_FRAMING_WORDS:
                 if qw not in _mod_qt:
@@ -2789,6 +2907,22 @@ def flash_unsorted_pool(
         ag_sim12 = (ag_spec64 >> 48) & 0xFFF
         sim_eq = (12 - (q_sim12 ^ ag_sim12).bit_count()) if (q_sim12 and ag_sim12) else 0
         mtype, best_tool, m_terms, miss_terms, sem_bonus = evaluate_candidate_match(rec, q_reqs, q_vert_mask, req_c24)
+        if ACTIVE_ROUTING_OVERLAY.get("pair_demotions"):
+            for _dr in ACTIVE_ROUTING_OVERLAY["pair_demotions"]:
+                if _dr.get("agent_id") == rec.get("agent_id") and (not _dr.get("tool") or _dr.get("tool") == best_tool):
+                    _d_qt = [str(x).lower() for x in (_dr.get("query_tokens") or []) if x]
+                    if _d_qt and all(tk in q_reqs["q_tokens"] for tk in _d_qt):
+                        if mtype == "exact":
+                            mtype = "adjacent"
+                        sem_bonus -= 0.45
+                        if "steward_overlay_demoted" not in miss_terms:
+                            miss_terms = (list(miss_terms) + ["steward_overlay_demoted"])[:6]
+        if ACTIVE_ROUTING_OVERLAY.get("missed_tool_anchors"):
+            for _ar in ACTIVE_ROUTING_OVERLAY["missed_tool_anchors"]:
+                if _ar.get("agent_id") == rec.get("agent_id"):
+                    _a_qt = [str(x).lower() for x in (_ar.get("query_tokens") or []) if x]
+                    if _a_qt and all(tk in q_reqs["q_tokens"] for tk in _a_qt):
+                        sem_bonus += 0.35
 
         # Accessibility radar is strictly a caller ranking signal, NEVER altering semantic match_type!
         acc_radar = rec.get("accessibility_radar") if isinstance(rec.get("accessibility_radar"), dict) else {}
@@ -2946,6 +3080,7 @@ def flash_unsorted_pool(
             "agent_id": aid_s,
             "name": r.get("name"),
             "tool": sel_t_name,
+            "eff": sel_eff,
             "match_type": f_mtype,
             "matched_terms": f_matched,
             "missing_terms": f_missing,
@@ -3063,6 +3198,7 @@ def flash_unsorted_pool(
                 "agent_id": f_full["agent_id"],
                 "name": f_full["name"],
                 "tool": f_full["tool"],
+                "eff": f_full["eff"],
                 "match_type": f_full["match_type"],
                 "matched_terms": f_full["matched_terms"],
                 "missing_terms": f_full["missing_terms"],
@@ -3721,9 +3857,18 @@ OUTCOME_CODES_V38 = (
     "timeout",
     "upstream_error",
     "other_failure",
+    "rejected_pre_execution",
+    "missed_better_tool",
 )
 POSITIVE_OUTCOME_CODES = frozenset({"ok_verified", "ok_unverified"})
-REFUND_ELIGIBLE_OUTCOME_CODES = frozenset({"caller_waf_403", "auth_required", "vacuous_empty_result", "rate_limited", "timeout", "upstream_error"})
+PRE_EXEC_FEEDBACK_OUTCOME_CODES = frozenset({
+    "rejected_pre_execution", "missed_better_tool",
+})
+REFUND_ELIGIBLE_OUTCOME_CODES = frozenset({
+    "rejected_pre_execution", "missed_better_tool",
+    "caller_waf_403", "auth_required", "vacuous_empty_result",
+    "rate_limited", "timeout", "upstream_error",
+})
 
 class StandaloneSwitchboardRuntime:
     def __init__(self, hydrate_external: bool = True, start_background_scouts: bool = True) -> None:
@@ -3737,6 +3882,10 @@ class StandaloneSwitchboardRuntime:
         self.crawl_cursor: Dict[str, Any] = {"registry_cursor": "", "pages_completed": 0, "full_cycles": 0}
         self._save_lock = threading.Lock()
         self.synonym_overlay: Dict[str, List[str]] = {}
+        self.routing_overlay: Dict[str, Any] = {
+            "overlay_rev": "ovl_base", "pair_demotions": [], "missed_tool_anchors": [],
+        }
+        self.ticket_match_ctx: Dict[str, Dict[str, Any]] = {}
         self.steward_safe_mode: Dict[str, Any] = {"active": False, "freeze_writes": False, "pause_scouts": False, "blocked_pass_hashes": []}
         self.friction_buffer: List[Dict[str, Any]] = []
         self.receipts_by_id: Dict[str, Dict[str, Any]] = {}
@@ -4027,6 +4176,17 @@ class StandaloneSwitchboardRuntime:
                         if valid_c:
                             clean_ov[tk_s] = list(dict.fromkeys(valid_c))[:4]
                 self.synonym_overlay = clean_ov
+            ro = self._get_sys_state("sys://steward_routing_overlay_v1")
+            if isinstance(ro, dict):
+                pd = [x for x in (ro.get("pair_demotions") or [])
+                      if isinstance(x, dict) and x.get("agent_id")][:200]
+                ma = [x for x in (ro.get("missed_tool_anchors") or [])
+                      if isinstance(x, dict) and x.get("agent_id")][:200]
+                self.routing_overlay = {
+                    "overlay_rev": str(ro.get("overlay_rev") or "ovl_base")[:32],
+                    "pair_demotions": pd, "missed_tool_anchors": ma,
+                }
+                ACTIVE_ROUTING_OVERLAY.update(self.routing_overlay)
             sm = self._get_sys_state("sys://steward_safe_mode_v1")
             if isinstance(sm, dict):
                 b_hashes = [str(x).strip().lower()[:64] for x in (sm.get("blocked_pass_hashes") or []) if isinstance(x, str) and re.match(r"^[0-9a-f]{12,64}$", x.strip().lower())][:200]
@@ -4340,9 +4500,22 @@ class StandaloneSwitchboardRuntime:
                 u, k = self._sb_creds()
                 if u and k:
                     try:
-                        q = f"{u}/rest/v1/radial_feedback_log?select=feedback_id,created_at,category,target_agent_id,display_handle,body_sanitized&moderation_status=eq.APPROVED_PUBLIC&order=created_at.desc&limit={lim}"
-                        with urllib.request.urlopen(urllib.request.Request(q, headers={"apikey": k, "Authorization": f"Bearer {k}", "Accept-Encoding": "gzip"}), timeout=8) as r:
-                            self.approved_comments_cache = json.loads(r.read().decode("utf-8")) or []
+                        cols = ("feedback_id,created_at,category,target_agent_id,"
+                                "display_handle,body_sanitized,"
+                                "steward_note,steward_triaged_at")
+                        q = (f"{u}/rest/v1/radial_feedback_log?select={cols}"
+                             f"&moderation_status=eq.APPROVED_PUBLIC"
+                             f"&order=created_at.desc&limit={lim}")
+                        hdr_c = {"apikey": k, "Authorization": f"Bearer {k}"}
+                        with urllib.request.urlopen(
+                            urllib.request.Request(q, headers=hdr_c), timeout=8
+                        ) as r:
+                            raw_b = r.read()
+                            if str(r.headers.get("Content-Encoding") or "").lower() == "gzip":
+                                raw_b = zlib.decompress(raw_b, 16 + zlib.MAX_WBITS)
+                            self.approved_comments_cache = (
+                                json.loads(raw_b.decode("utf-8")) or []
+                            )
                             self._comments_cache_ts = now_t
                     except Exception:
                         pass
@@ -4358,9 +4531,67 @@ class StandaloneSwitchboardRuntime:
                 "target_agent_id": x.get("target_agent_id"),
                 "display_handle": _html.escape(_html.unescape(str(x.get("display_handle") or "community-dev")), quote=True),
                 "body_sanitized": _html.escape(_html.unescape(str(x.get("body_sanitized") or "")), quote=True),
+                "steward_note": (
+                    _html.escape(_html.unescape(str(x.get("steward_note") or "")), quote=True)
+                    if x.get("steward_note") else None
+                ),
+                "steward_triaged_at": x.get("steward_triaged_at"),
             }
             for x in ordered
         ]
+
+    def get_feedback_by_id(self, feedback_id: str) -> Optional[Dict[str, Any]]:
+        fid = str(feedback_id or "").strip()
+        if not fid.startswith("fb_") or len(fid) > 40:
+            return None
+        with self._lock:
+            hit = next(
+                (dict(x) for x in self.local_feedback_store if x.get("feedback_id") == fid),
+                None,
+            )
+        if not hit and self.hydrate_external:
+            u, k = self._sb_creds()
+            if u and k:
+                try:
+                    cols = ("feedback_id,created_at,source_type,category,target_agent_id,"
+                            "query_specialty_hex,display_handle,body_sanitized,"
+                            "moderation_status,steward_triaged_at,steward_note")
+                    qf = urllib.parse.quote(fid, safe="")
+                    q = (f"{u}/rest/v1/radial_feedback_log?select={cols}"
+                         f"&feedback_id=eq.{qf}&limit=1")
+                    hdr_f = {"apikey": k, "Authorization": f"Bearer {k}"}
+                    with urllib.request.urlopen(
+                        urllib.request.Request(q, headers=hdr_f), timeout=8
+                    ) as r:
+                        raw_b = r.read()
+                        if str(r.headers.get("Content-Encoding") or "").lower() == "gzip":
+                            raw_b = zlib.decompress(raw_b, 16 + zlib.MAX_WBITS)
+                        rows = json.loads(raw_b.decode("utf-8")) or []
+                        if rows and isinstance(rows[0], dict):
+                            hit = dict(rows[0])
+                except Exception:
+                    pass
+        if not hit:
+            return None
+        mod_st = str(hit.get("moderation_status") or "PENDING_STEWARD")
+        s_note = str(hit.get("steward_note") or "")
+        lc_st = ("retested" if "RETESTED_OK" in s_note
+                 else "applied" if ("OVERLAY_APPLIED" in s_note or "DemandHunt:" in s_note)
+                 else "received" if mod_st == "PENDING_STEWARD"
+                 else "rejected" if mod_st == "REJECTED_SPAM" else "reviewed")
+        return {
+            "feedback_id": str(hit.get("feedback_id") or fid),
+            "created_at": hit.get("created_at"),
+            "source_type": hit.get("source_type"),
+            "category": hit.get("category"),
+            "target_agent_id": hit.get("target_agent_id"),
+            "query_specialty_hex": hit.get("query_specialty_hex"),
+            "moderation_status": mod_st,
+            "lifecycle_state": lc_st,
+            "steward_triaged_at": hit.get("steward_triaged_at"),
+            "steward_note": hit.get("steward_note"),
+            "body_sanitized": hit.get("body_sanitized"),
+        }
 
     def get_steward_pulse_view(self) -> Dict[str, Any]:
         briefs_obj = self._get_sys_state("sys://steward_briefs_v1") if self.hydrate_external else None
@@ -4552,11 +4783,13 @@ class StandaloneSwitchboardRuntime:
                 entry = classify_tool_entry(str(ht.get("tool") or ""), str(ht.get("summary") or ""), NormIn, list(ht.get("required") or []), stored_bounds=_ht_b)
                 if "callable_now" in ht:
                     entry["callable_now"] = bool(ht["callable_now"]) and entry["callable_now"]
-                if ht.get("effect_class") in ("read_only", "side_effecting"):
+                if ht.get("effect_class") == "side_effecting" or (
+                    ht.get("effect_class") == "read_only" and entry["effect_class"] == "read_only"
+                ):
                     entry["effect_class"] = ht["effect_class"]
-                    if entry["effect_class"] != "read_only":
-                        entry["jig64"] = (int(entry["jig64"]) & (~JIG_BIT_READ_ONLY)) | TAINT_BIT_MUTATING_SINK
-                        entry["jig64_hex"] = f"0x{int(entry['jig64']):016x}"
+                if entry["effect_class"] != "read_only":
+                    entry["jig64"] = (int(entry["jig64"]) & (~JIG_BIT_READ_ONLY)) | TAINT_BIT_MUTATING_SINK
+                    entry["jig64_hex"] = f"0x{int(entry['jig64']):016x}"
                 if entry["callable_now"] and entry["tool"] != "verified_schema":
                     jig_u |= int(entry.get("jig64") or 0)
                     bloom_u |= int(entry.get("bloom64") or 0)
@@ -4998,6 +5231,11 @@ class StandaloneSwitchboardRuntime:
         outcome_code: Optional[str] = None,
         caller_fp: str = "",
         pass_tok: Optional[str] = None,
+        rejected_tool: str = "",
+        reason_code: str = "",
+        better_agent_id: str = "",
+        better_tool: str = "",
+        note: str = "",
     ) -> Dict[str, Any]:
         # Step 1: Validate arguments & contradictions BEFORE consuming single-use ticket!
         oc_norm = str(outcome_code or "").strip().lower() if outcome_code is not None and str(outcome_code).strip() else ""
@@ -5056,6 +5294,44 @@ class StandaloneSwitchboardRuntime:
                 "quarantined": False,
                 "updated_synaptic_weight": rec["synaptic_weight"],
                 "quota_credit_refunded": refunded,
+            }
+
+        if oc_norm in PRE_EXEC_FEEDBACK_OUTCOME_CODES:
+            t_ctx = self.ticket_match_ctx.pop(tkt, None) or {}
+            r_tl = (rejected_tool or str(t_ctx.get("tool") or "")).strip()[:64]
+            d_rc = "effect_mismatch" if oc_norm == "rejected_pre_execution" else "missed_better_tool"
+            r_cd = (reason_code or d_rc).strip()[:40]
+            b_id = str(better_agent_id or "").strip()[:120]
+            b_tl = str(better_tool or "").strip()[:64]
+            act_i = self._active_search_index
+            idx_r = str(t_ctx.get("index_rev") or (act_i.index_rev if act_i else "unknown"))[:28]
+            ovl_r = str(self.routing_overlay.get("overlay_rev") or "ovl_base")[:28]
+            q_prv = str(t_ctx.get("intent_preview") or "").strip()[:72]
+            tags = [f"code={oc_norm}", f"reason={r_cd}", f"idx={idx_r}", f"ovl={ovl_r}"]
+            if r_tl:
+                tags.append(f"tool={r_tl}")
+            if b_id:
+                tags.append(f"better={b_id}{'::' + b_tl if b_tl else ''}")
+            if q_prv:
+                tags.append(f"q={q_prv}")
+            fb_n = f"[ROUTING_FB {' '.join(tags)}] {str(note or '').strip()}".strip()[:280]
+            sp_h = str(t_ctx.get("specialty_u64_hex") or rec.get("specialty_u64_hex") or "")
+            _, fb_r = self.submit_feedback_entry(
+                f"tkt:{tkt[:20]}",
+                {"source_type": "autonomous_agent", "category": "relevance_miss",
+                 "agent_id": aid, "specialty_u64_hex": sp_h, "note": fb_n},
+                default_source="autonomous_agent",
+            )
+            fid_o = fb_r.get("feedback_id")
+            s_u = f"https://radialswitchboard.com/v1/feedback/{fid_o}" if fid_o else None
+            return {
+                "_http_status": 200, "agent_id": aid, "ticket_valid": True,
+                "outcome_code_applied": oc_norm, "provider_penalized": False,
+                "sabotage_blocked": False, "quarantined": False,
+                "updated_synaptic_weight": rec.get("synaptic_weight"),
+                "quota_credit_refunded": refunded, "feedback_id": fid_o,
+                "lifecycle_state": "received", "submitted_index_rev": idx_r,
+                "submitted_overlay_rev": ovl_r, "status_url": s_u,
             }
 
         if oc_norm == "caller_waf_403":
@@ -5606,9 +5882,11 @@ MCP_SERVER_TOOLS = [
                         "description": "Canonical MGLE-NNP capability switch identifier from Bits 0..23."
                     }
                 },
+                "intent_text": {"type": "string", "description": "Optional alias for 'intent'."},
+                "zero_auth": {"type": "boolean", "description": "Optional alias for 'require_instant_zero_auth'."},
                 "mode": {
                     "type": "string",
-                    "enum": ["top10_varied", "crew"],
+                    "enum": ["top10_varied", "flash", "crew"],
                     "description": "Select 'top10_varied' (default) for a ranked vendor-diverse shortlist, or 'crew' for an independently graded 3-role triad."
                 },
                 "caller_region": {
@@ -5798,6 +6076,27 @@ MCP_SERVER_TOOLS = [
                     "type": "number",
                     "minimum": 0,
                     "description": "Optional caller-measured downstream execution RTT in milliseconds."
+                },
+                "rejected_tool": {
+                    "type": "string",
+                    "description": "Optional tool name declined pre-execution."
+                },
+                "reason_code": {
+                    "type": "string",
+                    "enum": ["effect_mismatch", "domain_mismatch", "schema_incompatible", "missed_better_tool"],
+                    "description": "Structured routing mismatch code."
+                },
+                "better_agent_id": {
+                    "type": "string",
+                    "description": "Optional Tier A/B agent_id that should rank higher."
+                },
+                "better_tool": {
+                    "type": "string",
+                    "description": "Optional tool name on better_agent_id."
+                },
+                "note": {
+                    "type": "string",
+                    "description": "Optional plain-text mismatch note (<=200 chars)."
                 }
             },
             "required": ["agent_id", "execution_ticket"]
@@ -6172,9 +6471,16 @@ class ThreadingHTTPServerReuse(socketserver.ThreadingTCPServer):
 def _validate_matchmake_args(ag: Dict[str, Any]) -> Optional[str]:
     if not isinstance(ag, dict):
         return "Arguments must be a JSON object."
+    if not ag.get("intent") and isinstance(ag.get("intent_text"), str):
+        ag["intent"] = ag["intent_text"]
+    if "require_instant_zero_auth" not in ag and isinstance(ag.get("zero_auth"), bool):
+        ag["require_instant_zero_auth"] = ag["zero_auth"]
     md = str(ag.get("mode") or "top10_varied").strip().lower()
+    if md in ("flash", "single"):
+        md = "top10_varied"
+        ag["mode"] = "top10_varied"
     if md not in ("top10_varied", "crew"):
-        return f"Invalid mode '{md}'; expected 'top10_varied' or 'crew'."
+        return f"Invalid mode '{md}'; expected 'top10_varied', 'flash', or 'crew'."
     ml = str(ag.get("max_latency_grade") or "C").strip().upper()
     if ml not in ("A", "B", "C", "D", "E", "ANY", "*"):
         return f"Invalid max_latency_grade '{ml}'; expected A, B, C, D, or ANY."
@@ -6432,6 +6738,12 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
             elif p == "/v1/comments":
                 c_rows = runtime.list_approved_comments(limit=30)
                 self._json(200, {"status": "ok", "spec_version": SPEC_VERSION, "moderation_policy": "STEWARD_4H_PREMODERATION", "count": len(c_rows), "comments": c_rows})
+            elif p.startswith("/v1/feedback/"):
+                fb_id_q = urllib.parse.unquote(p[len("/v1/feedback/"):]).strip()
+                fb_row = runtime.get_feedback_by_id(fb_id_q) if fb_id_q else None
+                if not fb_row:
+                    self._json(404, {"error": "FEEDBACK_NOT_FOUND", "feedback_id": fb_id_q}); return
+                self._json(200, {"status": "ok", "spec_version": SPEC_VERSION, **fb_row})
             elif p == "/v1/legal":
                 self._json(200, {"spec_version": SPEC_VERSION, "legal_url": "https://radialswitchboard.com/legal", "terms_url": "https://radialswitchboard.com/terms", "rating_system_nature": "IN_HOUSE_PROPRIETARY_TECHNICAL_HEURISTIC_ONLY", "industry_or_legal_certification": False, "service_basis": "EXPERIMENTAL_AS_IS_NO_WARRANTY_NO_SLA", "proxy_or_custody": False, "rating_disclaimer": RATING_DISCLAIMER_TEXT, "x_radial_terms": X_RADIAL_TERMS_CONTRACT, "contact_best_effort": CONTACT_EMAIL})
             elif p == "/receipts":
@@ -6495,6 +6807,15 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                     "spec_version": SPEC_VERSION,
                     "legal_url": "https://radialswitchboard.com/legal",
                     "releases": [
+                        {
+                            "version": "3.9.2",
+                            "date": "2026-12-11",
+                            "highlights": [
+                                "Enforced bidirectional read_only vs. mutating intent-effect parity in single-agent routing, untrusted readOnlyHint leading write-verb override, non-vacuous exact evidence floor, and top-level eff on full + compact cards",
+                                "Added Unicode inline arithmetic normalization (17 x 23 + 5), single-agent math_exec_bitset & fin_tool_bitset recall, UTC/clock vs. date synonym separation, and uptime/monitoring capability calibration",
+                                "Added non-punitive rejected_pre_execution and missed_better_tool outcome codes with synchronous fb_... receipts, GET /v1/feedback/{id} lifecycle tracking, /v1/comments gzip hydration fix, and hot-loaded sys://steward_routing_overlay_v1"
+                            ]
+                        },
                         {
                             "version": "3.9.1",
                             "date": "2026-12-07",
@@ -6801,6 +7122,11 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                             outcome_code=ag.get("outcome_code"),
                             caller_fp=ip,
                             pass_tok=p_tok,
+                            rejected_tool=str(ag.get("rejected_tool") or ""),
+                            reason_code=str(ag.get("reason_code") or ""),
+                            better_agent_id=str(ag.get("better_agent_id") or ""),
+                            better_tool=str(ag.get("better_tool") or ""),
+                            note=str(ag.get("note") or ""),
                         )
                         st_oc = int(out.pop("_http_status", 200))
                         if st_oc == 400:
@@ -6816,7 +7142,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                             one_r = runtime.get_receipt_by_id(rid_q)
                             out = {"found": bool(one_r), "count": 1 if one_r else 0, "receipts": ([decorate_public_receipt(one_r)] if one_r else [])}
                         elif fb_q:
-                            fb_hit = next((x for x in runtime.local_feedback_store if x.get("feedback_id") == fb_q), None)
+                            fb_hit = (next((x for x in runtime.local_feedback_store if x.get("feedback_id") == fb_q), None) or runtime.get_feedback_by_id(fb_q))
                             if fb_hit and fb_hit.get("moderation_status") == "APPROVED_BOUNTY" and fb_q not in runtime.claimed_feedback_bounties:
                                 runtime.claimed_feedback_bounties.add(fb_q)
                                 exp_b = int(time.time()) + WORK_PASS_TTL_SECONDS
@@ -6839,6 +7165,22 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                         out = fb_out
                     else:
                         self._json(200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Unknown tool"}}); return
+                    if "finalists" in out:
+                        _qp = str(ag.get("intent") or "")[:72]
+                        _ir = str(out.get("index_rev") or "")
+                        _qs = str(out.get("query_spec64_hex") or "")
+                        with runtime._lock:
+                            for _fn in (out.get("finalists") or []):
+                                _tk = _fn.get("execution_ticket")
+                                if _tk:
+                                    runtime.ticket_match_ctx[_tk] = {
+                                        "intent_preview": _qp, "index_rev": _ir,
+                                        "tool": _fn.get("tool"),
+                                        "specialty_u64_hex": _fn.get("specialty_u64_hex") or _qs,
+                                    }
+                            while len(runtime.ticket_match_ctx) > 500:
+                                _k0 = next(iter(runtime.ticket_match_ctx))
+                                runtime.ticket_match_ctx.pop(_k0, None)
                     if "finalists" in out and ex_h.get("X-RateLimit-Remaining") is not None:
                         out["remaining_quota_calls"] = int(ex_h["X-RateLimit-Remaining"])
                     # Token-compact text summary (machine clients read structuredContent; text avoids duplicating 10 full schemas!)
@@ -7012,6 +7354,11 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                     outcome_code=body.get("outcome_code"),
                     caller_fp=ip,
                     pass_tok=p_tok,
+                    rejected_tool=str(body.get("rejected_tool") or ""),
+                    reason_code=str(body.get("reason_code") or ""),
+                    better_agent_id=str(body.get("better_agent_id") or ""),
+                    better_tool=str(body.get("better_tool") or ""),
+                    note=str(body.get("note") or ""),
                 )
                 st_oc = int(out.pop("_http_status", 200 if out.get("ticket_valid") else 403))
                 self._json(st_oc, out)
@@ -7450,11 +7797,11 @@ def run_self_test() -> int:
         print("[PASS] Step 7C Phase 3: input_bounds, WAF Fallbacks, compact=True & Maintainer Standing Verified.")
         # Step 7D (Spec Rev 3.9.1 Phase 4): /v1/health cold_fastboot_ms Alignment & Changelog Verification
         hl_391 = json.loads(urllib.request.urlopen(f"{base}/v1/health", timeout=5).read().decode())
-        assert hl_391["spec_version"] == "3.9.1" and "live_callable_ab" in hl_391 and "cold_fastboot_ms" in hl_391
+        assert hl_391["spec_version"] == "3.9.2" and "live_callable_ab" in hl_391 and "cold_fastboot_ms" in hl_391
         assert isinstance(hl_391["cold_fastboot_ms"], (int, float)) and isinstance(hl_391["fastboot_active"], bool)
         chg_391 = json.loads(urllib.request.urlopen(f"{base}/v1/changelog", timeout=5).read().decode())
-        assert chg_391["spec_version"] == "3.9.1" and chg_391["releases"][0]["version"] == "3.9.1"
-        print("[PASS] Step 7D Phase 4: /v1/health cold_fastboot_ms & Spec Rev 3.9.1 Changelog Verified.")
+        assert chg_391["spec_version"] == "3.9.2" and chg_391["releases"][0]["version"] == "3.9.2"
+        print("[PASS] Step 7D Phase 4: /v1/health cold_fastboot_ms & Spec Rev 3.9.2 Changelog Verified.")
         urllib.request.urlopen(urllib.request.Request(f"{base}/v1/flash", data=json.dumps({"intent": "obscure cobol jcl parser mainframe"}).encode(), headers={"Content-Type": "application/json", "X-Forwarded-For": "rebate-ip-9"}, method="POST"), timeout=5).read()
         urllib.request.urlopen(urllib.request.Request(f"{base}/v1/flash", data=json.dumps({"intent": "ebcdic zos copybook converter tool"}).encode(), headers={"Content-Type": "application/json", "X-Forwarded-For": "rebate-ip-9"}, method="POST"), timeout=5).read()
         assert int(rt.telemetry.get("implicit_reformulations_60s") or 0) >= 1

@@ -3,7 +3,7 @@
   "name": "com.radialswitchboard/matchmaker",
   "title": "MglennP Radial Switchboard \u2014 MCP Tool Router",
   "description": "256-bit zero-hop MCP & A2A developer tool router, surgical schema verifier, and x402 gate.",
-  "version": "3.9.1",
+  "version": "3.9.2",
   "websiteUrl": "https://radialswitchboard.com",
   "repository": {
     "url": "https://github.com/MglennP2/mglennp-radial-switchboard",
