@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MglennP Radial Switchboard -- Spec Rev 3.9.2 (256-Bit MGLE-NNP + SPEC-64 + JIG-64 + BLOOM-64 + Sub-500ms FastBoot + Multi-Stage Scout Quorum + x402 V2) | support@radialswitchboard.com"""
+"""MglennP Radial Switchboard -- Spec Rev 3.9.3 (256-Bit MGLE-NNP + SPEC-64 + JIG-64 + BLOOM-64 + Sub-500ms FastBoot + Multi-Stage Scout Quorum + x402 V2) | support@radialswitchboard.com"""
 from __future__ import annotations
 
 import argparse, base64, concurrent.futures, csv, datetime, hashlib, hmac, http.server
@@ -7,7 +7,7 @@ import io, ipaddress, json, os, pickle, random, re, secrets, socketserver, ssl, 
 import urllib.error, urllib.parse, urllib.request
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-SPEC_VERSION = "3.9.2"
+SPEC_VERSION = "3.9.3"
 SCHEMA_NIBBLE = 0x3
 CONTACT_EMAIL = "support@radialswitchboard.com"
 PUBLIC_GITHUB_REPO = "https://github.com/MglennP2/mglennp-radial-switchboard"
@@ -319,9 +319,9 @@ def build_surgical_schema(
                     has_enum_or_fmt = True
                 if it_out:
                     p_out["items"] = it_out
-            desc_p = str(resolved.get("description") or "").strip()
-            if desc_p and len(desc_p) <= 56 and desc_p.lower() != pk.lower().replace("_", " "):
-                p_out["description"] = desc_p
+            desc_p = " ".join(str(resolved.get("description") or "").split())
+            if desc_p and desc_p.lower() != pk.lower().replace("_", " "):
+                p_out["description"] = desc_p[:110]
             if not p_out and tp_s and tp_s != "any":
                 p_out["type"] = tp_s.split("|") if "|" in tp_s else tp_s
             surg_props[pk] = p_out
@@ -1197,13 +1197,16 @@ def build_x402_payment_response_b64(tx_hash: str = "", success: bool = True, err
     return base64.b64encode(json.dumps(obj, separators=(",", ":")).encode("utf-8")).decode("ascii")
 
 def extract_vendor_domain(ep: str) -> str:
-    host = (urllib.parse.urlparse(ep).hostname or "").lower().strip(".") if "://" in (ep or "") else ""
-    if not host: return (ep or "").lower()[:32]
-    pts = host.split(".")
-    return ".".join(pts[-3:]) if len(pts) >= 3 and ".".join(pts[-2:]) in MULTI_PART_TLDS else (".".join(pts[-2:]) if len(pts) >= 2 else host)
+    if "://" not in (ep or ""):
+        return (ep or "").lower()[:32]
+    return extract_registrable_vendor(ep)
 
 INLINE_ARITH_PAT = re.compile(
     r"(?:^|[\s(])(?:\d+(?:\.\d+)?\s*(?:[\u00d7\u00f7+*^]|\*\*)\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s+[\-/]\s+\d+(?:\.\d+)?)"
+)
+VERBAL_ARITH_PAT = re.compile(
+    r"\b(?:multiply|multiplied|divide|divided|subtract|subtracted|plus|minus|times|add|added|sum\s+of|product\s+of|quotient\s+of)\b",
+    re.I,
 )
 MUTATING_QUERY_VERBS = frozenset({
     "create", "creating", "delete", "deleting", "destroy", "drop",
@@ -1211,11 +1214,21 @@ MUTATING_QUERY_VERBS = frozenset({
     "send", "upload", "upsert",
 })
 
-def _normalize_inline_math_query(raw_text: str) -> str:
+def _has_arithmetic_expression_intent(raw_text: str) -> bool:
     s = raw_text or ""
     norm = s.replace("\u00d7", " * ").replace("\u00f7", " / ").replace("\u2212", " - ")
     if INLINE_ARITH_PAT.search(s) or INLINE_ARITH_PAT.search(norm):
-        return f"{norm} arithmetic calculate calculator expression"
+        return True
+    if VERBAL_ARITH_PAT.search(norm) and not re.search(r"\b\d{4}-\d{2}-\d{2}\b", norm):
+        if len(re.findall(r"\b\d+(?:\.\d+)?\b", norm)) >= 2:
+            return True
+    return False
+
+def _normalize_inline_math_query(raw_text: str) -> str:
+    s = raw_text or ""
+    norm = s.replace("\u00d7", " * ").replace("\u00f7", " / ").replace("\u2212", " - ")
+    if _has_arithmetic_expression_intent(s):
+        return f"{norm} arithmetic calculate calculator"
     return norm
 
 def infer_capabilities_from_intent(txt: str) -> List[str]:
@@ -1225,6 +1238,10 @@ def infer_capabilities_from_intent(txt: str) -> List[str]:
         for piece in tok.split("_"):
             if len(piece) >= 2: wset.add(piece)
     m = [c for c, kws in CAPABILITY_KEYWORDS.items() if any(_kw_matches_text(k, low, wset) for k in kws)]
+    if "web_fetch" in m and len(m) >= 2 and not (
+        wset & {"http", "https", "url", "urls", "website", "websites", "webpage", "scrape", "scraping", "crawl", "crawler", "browser", "html", "dom"}
+    ):
+        m = [c for c in m if c != "web_fetch"]
     return m if m else ["general"]
 
 def issue_execution_ticket(agent_id: str, now_unix: Optional[int] = None) -> str:
@@ -1295,8 +1312,8 @@ def select_varied_top_k(scored: Sequence[Tuple[float, Dict[str, Any]]], top_k: i
     return chosen, {"requested_top_k": lim, "returned_count": len(chosen), "unique_vendor_domains": len(v_seen), "unique_tool_schemas": len(s_seen), "monoculture_protection": "ACTIVE_LINEAGE_DIVERSITY"}
 
 SHARED_PAAS_SUFFIXES = (
-    ".workers.dev", ".vercel.app", ".netlify.app", ".run.app", ".fly.dev",
-    ".railway.app", ".onrender.com", ".herokuapp.com", ".github.io", ".fastmcp.app",
+    ".workers.dev", ".pages.dev", ".deno.dev", ".vercel.app", ".netlify.app", ".run.app",
+    ".fly.dev", ".railway.app", ".onrender.com", ".herokuapp.com", ".github.io", ".fastmcp.app",
 )
 MULTI_PART_TLDS = ("co.uk", "org.uk", "ac.uk", "com.au", "co.jp", "com.br", "co.in")
 
@@ -1330,7 +1347,7 @@ MATH_EXEC_TOOL_TOKS = frozenset({
 })
 MATH_INPUT_KEYS = frozenset({
     "expression", "expr", "formula", "equation", "equations",
-    "numbers", "values", "operands", "series", "a", "b", "x", "y",
+    "numbers", "values", "operands", "series", "a", "b", "x", "y", "lhs", "rhs",
 })
 
 def _tool_has_ddl_linter_signature(tn_low: str, t_all: frozenset[str]) -> bool:
@@ -1554,9 +1571,13 @@ def assemble_complementary_crew(
     comb = 0
     for m in masks:
         comb |= m
+    _sql_db = CAPABILITY_BITS["sql"] | CAPABILITY_BITS["database"]
+    eff_comb = (comb | _sql_db) if ((req_cap & _sql_db) == _sql_db and (comb & _sql_db) and role_mtypes.get("1_COMPUTE_EXECUTION") == "exact") else comb
+    _m0 = masks[0] if masks else 0
+    eff_m0 = (_m0 | _sql_db) if ((req_cap & _sql_db) == _sql_db and (_m0 & _sql_db) and role_mtypes.get("1_COMPUTE_EXECUTION") == "exact") else _m0
     den = max(1, req_cap.bit_count()) if req_cap else 1
-    scov = round(min(100.0, (((masks[0] if masks else 0) & req_cap).bit_count() / den) * 100.0), 1) if req_cap else 100.0
-    ccov = round(min(100.0, ((comb & req_cap).bit_count() / den) * 100.0), 1) if req_cap else 100.0
+    scov = round(min(100.0, ((eff_m0 & req_cap).bit_count() / den) * 100.0), 1) if req_cap else 100.0
+    ccov = round(min(100.0, ((eff_comb & req_cap).bit_count() / den) * 100.0), 1) if req_cap else 100.0
     ver_ok = bool(ver_flags[-1]) if len(ver_flags) >= 3 else False
     indep_ok = (len(u_vends) == len(crew) and len(crew) == 3)
     handoff_ok = bool(len(crew) == 3 and len(role_tools) == 3 and ver_ok)
@@ -1580,7 +1601,7 @@ def assemble_complementary_crew(
         if non_ver_req and ((comb & non_ver_req) == 0) and not crew_q_toks:
             handoff_ok = False
     mvals = list(role_mtypes.values())
-    if len(crew) == 3 and indep_ok and handoff_ok and all(v == "exact" for v in mvals):
+    if len(crew) == 3 and indep_ok and handoff_ok and all(v == "exact" for v in mvals) and ccov >= 99.9:
         crew_mt = "exact"
     elif len(crew) >= 1 and any(v in ("exact", "adjacent") for v in mvals):
         crew_mt = "partial"
@@ -1798,12 +1819,14 @@ CONCEPT_SYNONYM_GROUPS: Tuple[frozenset[str], ...] = (
     frozenset({"realtime", "real_time", "intraday", "live_market", "spot_price"}),
     frozenset({"statute", "statutes", "legislation", "public_law", "usc", "cfr", "regulatory"}),
     frozenset({"finance", "financial", "market", "equities", "stocks", "stock", "ticker", "ohlcv", "macro"}),
-    frozenset({"math", "mathematical", "symbolic", "sympy", "wolfram", "solver", "calculus", "arithmetic", "calculate", "calculator"}),
+    frozenset({"math", "mathematical", "symbolic", "sympy", "wolfram", "solver", "calculus",
+               "arithmetic", "calculate", "calculator", "evaluate_expression",
+               "multiply", "multiplication", "add", "addition", "subtract", "subtraction",
+               "divide", "division", "plus", "minus", "times"}),
     frozenset({"epoch", "unix", "unix_time", "unix_timestamp", "timestamp", "posix"}),
     frozenset({"date", "dates", "datetime", "iso", "iso8601", "rfc3339"}),
-    frozenset({"utc", "gmt", "timezone", "timezones", "clock", "world_clock",
-               "current_time", "datetime", "iso8601", "rfc3339"}),
-    frozenset({"time", "current_time", "clock", "timestamp", "datetime", "utc", "timezone"}),
+    frozenset({"utc", "gmt", "timezone", "timezones"}),
+    frozenset({"time", "current_time", "clock", "world_clock"}),
     frozenset({"uptime", "heartbeat", "healthcheck", "availability", "status_page", "ping"}),
     frozenset({"monitor", "monitors", "monitoring", "watchdog", "observability"}),
     frozenset({"website", "websites", "webpage", "url", "http", "https"}),
@@ -1830,10 +1853,12 @@ NON_CONSTRAINT_FILLER_WORDS = frozenset({
     "string", "literal", "value", "details", "detail", "human", "readable", "event", "events",
     "create", "creating", "evaluate", "evaluating", "calculate", "calculating",
     "numerical", "number", "result", "results", "utf", "utf8",
+    "expression", "expressions", "analytics", "analytic", "analytical",
 })
 TOOL_FRAMING_WORDS = frozenset({
     "convert", "converting", "conversion", "converter", "transform", "translate", "compute", "computing",
     "reproduce", "reproducing", "string", "literal", "value", "details", "detail", "human", "readable",
+    "readonly", "read", "only",
 })
 GENERIC_MODIFIER_WORDS = frozenset({
     "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "twenty", "thirty",
@@ -2016,31 +2041,51 @@ def _tool_satisfies_conversion_dir(vt: Optional[Dict[str, Any]], conv_dir: str) 
     if not conv_dir or not isinstance(vt, dict):
         return True
     tn_l = str(vt.get("tool") or "").lower()
+    sum_l = str(vt.get("summary") or "").lower()
+    t_blob = f"{tn_l} {sum_l}"
+    non_conv = ("days_until", "countdown", "astronomy", "moon", "cron", "duration",
+                "week_bounds", "extract_dates", "business_days", "daily_briefing",
+                "briefing", "current_time", "get_current_time", "since", "time_ago")
+    if any(nc in tn_l for nc in non_conv):
+        return False
+    if not any(ew in t_blob for ew in ("epoch", "unix", "timestamp", "posix")):
+        return False
+    conv_signals = (
+        "convert", "to_epoch", "to_unix", "from_epoch", "from_unix",
+        "date_to", "iso_to", "epoch_to", "unix_to", "timestamp_to",
+        "to unix", "to epoch", "to iso", "from unix", "from epoch", "parse",
+    )
+    if not any(cw in t_blob for cw in conv_signals):
+        return False
     inps = vt.get("inputs") if isinstance(vt.get("inputs"), dict) else {}
     reqs = [str(r) for r in (vt.get("required") or []) if str(r) in inps]
-    if reqs:
-        items = [(str(k).lower(), str(inps[k]).lower()) for k in reqs]
-    else:
-        items = [(str(k).lower(), str(v).lower()) for k, v in inps.items()]
+    items = [(str(k).lower(), str(inps[k]).lower()) for k in reqs] if reqs else [(str(k).lower(), str(v).lower()) for k, v in inps.items()]
     aux_k = {"timezone", "tz", "format", "fmt", "locale", "unit", "units", "precision"}
-    prim = [(k, t) for k, t in items if k not in aux_k] or items
+    prim = [(k, t) for k, t in items if k not in aux_k]
+    if not prim:
+        return False
     if conv_dir == "date_to_epoch":
         rev_p = r"(?:^|_)(?:epoch|unix|timestamp)_to_(?:date|iso|time|utc|human)|^from_(?:epoch|unix)"
-        if re.search(rev_p, tn_l) and not re.search(r"date_to|iso_to|to_epoch|to_unix", tn_l):
+        if re.search(rev_p, tn_l) and not re.search(r"date_to|iso_to|to_epoch|to_unix|between", t_blob):
             return False
-        return bool(prim) and any(
-            ("string" in pt and not any(ew in pk for ew in ("epoch", "unix_ts", "millis")))
-            or (pt == "any" and any(dw in pk for dw in ("date", "iso", "datetime", "time_str", "input")))
+        if "unix timestamp" in sum_l and "between" not in sum_l and not any(w in sum_l for w in ("date string", "iso-8601", "iso8601", "rfc3339", "from date", "date to")):
+            if all(any(nt in pt for nt in ("number", "integer", "int", "float")) for _, pt in prim):
+                return False
+        dt_k = ("date", "iso", "datetime", "time", "input", "value", "str", "timestamp", "ts")
+        return any(
+            (("string" in pt or pt == "any") and any(dw in pk for dw in dt_k)
+             and not any(ew in pk for ew in ("epoch", "unix_ts", "millis", "lat", "lon", "event", "timezone")))
             for pk, pt in prim
         )
     if conv_dir == "epoch_to_date":
         rev_p = r"(?:^|_)(?:date|iso|datetime|time)_to_(?:epoch|unix|timestamp)|^to_(?:epoch|unix)"
-        if re.search(rev_p, tn_l) and not re.search(r"epoch_to|unix_to|from_epoch|from_unix", tn_l):
+        if re.search(rev_p, tn_l) and not re.search(r"epoch_to|unix_to|from_epoch|from_unix|between", t_blob):
             return False
-        ep_k = ("epoch", "unix", "timestamp", "ts", "seconds", "millis")
-        return bool(prim) and any(
-            any(nt in pt for nt in ("integer", "int", "number", "float"))
-            or (("string" in pt or pt == "any") and any(ew in pk for ew in ep_k) and "date" not in pk)
+        ep_k = ("epoch", "unix", "timestamp", "ts", "seconds", "millis", "input", "value", "time")
+        bad_k = ("lat", "lon", "count", "days", "year", "month", "limit", "date", "timezone", "tz")
+        return any(
+            any(ew in pk for ew in ep_k) and not any(bk == pk for bk in bad_k)
+            and (any(nt in pt for nt in ("integer", "int", "number", "float", "string")) or pt == "any")
             for pk, pt in prim
         )
     return True
@@ -2145,6 +2190,22 @@ def extract_query_requirements(intent_text: str, norm_caps: Sequence[str], zero_
             "text_digest_compute",
             frozenset({"text", "input", "data", "message", "string", "payload", "content", "value"}),
         ))
+    _narrow_calc_q = {"tax", "cashback", "margin", "margins", "mortgage", "bmi", "cron", "pcb",
+                      "impedance", "contrast", "shipping", "quote", "holiday", "days_until"}
+    if not (q_toks & _narrow_calc_q) and not conv_dir and not req_formats and (
+        _has_arithmetic_expression_intent(intent_text or "")
+        or (bool(q_toks & {"arithmetic", "calculator", "multiply", "multiplication", "divide", "division", "subtract", "subtraction"})
+            and not bool(q_toks & {"sql", "ohlcv", "ticker"}))
+    ):
+        req_checks.append(("general_math_compute", MATH_EXEC_TOOL_TOKS))
+    if (
+        not conv_dir and not req_formats
+        and bool(q_toks & {"time", "clock", "current_time"})
+        and bool(q_toks & {"utc", "gmt", "timezone", "timezones", "now", "current"})
+        and not bool(q_toks & {"convert", "epoch", "unix", "duration", "until", "astronomy",
+                               "sunrise", "moon", "briefing", "week", "ohlcv", "sql"})
+    ):
+        req_checks.append(("current_clock_read", frozenset({"current_time", "clock", "world_clock", "now", "utc"})))
     req_readonly = bool(
         "readonly" in q_toks or ("read" in raw_low and "only" in raw_low)
         or "non-destructive" in raw_low or "without creating" in raw_low
@@ -2247,16 +2308,25 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
     conv_dir = str(q_reqs.get("conversion_dir") or "")
     wants_scripture_text = bool(q_toks & {"kjv", "king_james", "verse", "chapter", "passage"})
     wants_clock_read = bool((q_toks & {"utc", "clock", "gmt"}) and not (q_toks & {"convert", "epoch", "unix"}))
+    wants_url_mon = bool(i_eff == "mutating" and (q_toks & {"uptime", "monitor", "monitoring"}) and (q_toks & {"website", "websites", "webpage", "url", "http", "https"}))
+    has_ro_ptool = any(p[4] == "read_only" for p in ptools)
     for tn, t_all, t_in, t_ops, eff in ptools:
-        if q_reqs["req_readonly"] and eff != "read_only":
+        if (q_reqs["req_readonly"] or (i_eff == "read_only" and has_ro_ptool)) and eff != "read_only":
             continue
         dom_h = len(t_all & td_toks)
         in_h = len(t_in & td_toks) * 2 + len(t_in & q_toks)
         dir_adj = (8 if _tool_satisfies_conversion_dir(vt_by_name.get(tn), conv_dir) else -8) if conv_dir else 0
         eff_adj = (-12 if (i_eff == "read_only" and eff != "read_only")
                    else (6 if (i_eff == "mutating" and (eff != "read_only" or (t_ops & (OP_BIT_GENERATE | OP_BIT_MUTATE)))) else 0))
-        if i_eff == "mutating" and ("create" in q_toks) and tn.lower().startswith(("create_", "add_", "provision_", "register_")):
+        if i_eff == "mutating" and ("create" in q_toks) and tn.lower().startswith(("create_", "add_", "provision_", "register_", "start_")):
             eff_adj += 6
+        if wants_url_mon:
+            _vt_m = vt_by_name.get(tn) or {}
+            _sum_m = str(_vt_m.get("summary") or "").lower()
+            if (t_in & {"url", "urls", "website", "target_url"}) and "dead-man" not in _sum_m and "dead man" not in _sum_m:
+                eff_adj += 6
+            if not (set(_vt_m.get("required") or []) & {"project_id", "account_id", "org_id", "workspace_id"}):
+                eff_adj += 3
         if wants_clock_read and eff == "read_only" and (t_all & {"utc", "clock", "current", "now", "timezone"}):
             eff_adj += (5 if len(vt_by_name.get(tn, {}).get("required") or []) == 0 else 2)
         sc_t = dom_h * 4 + in_h * 2 + len(t_all & q_toks) + (3 if (req_op and (t_ops & req_op)) else 0) + dir_adj + eff_adj
@@ -2354,6 +2424,48 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
             else:
                 missing.append("raw_text_hash_computation")
                 mandatory_veto = True
+        elif chk_lbl == "general_math_compute":
+            _vt_b = vt_by_name.get(best_tool) or {}
+            _in_keys_b = {str(k).lower() for k in (_vt_b.get("inputs") or {}).keys()}
+            _req_keys_b = {str(k).lower() for k in (_vt_b.get("required") or [])}
+            _expr_ports = {"expression", "expr", "formula", "equation", "equations", "math_expression"}
+            _oper_ports = {"operands", "numbers", "values", "lhs", "rhs", "a", "b", "x", "y"}
+            _allow_req = _expr_ports | _oper_ports | {
+                "operation", "op", "operator", "precision", "decimals",
+                "variables", "vars", "mode", "format", "units",
+            }
+            _has_m_tok = bool(best_t_all & {
+                "calculate", "calc", "calculator", "arithmetic", "math", "mathematical",
+                "sympy", "wolfram", "solver", "evaluate", "evaluate_expression", "dimensional", "equation", "algebra",
+            })
+            _has_port = bool(_in_keys_b & _expr_ports) or (
+                ("operands" in _in_keys_b or "numbers" in _in_keys_b)
+                or ({"a", "b"} <= _in_keys_b) or ({"x", "y"} <= _in_keys_b) or ({"lhs", "rhs"} <= _in_keys_b)
+            )
+            _req_clean = bool(_in_keys_b) and (_req_keys_b <= _allow_req)
+            _narrow_m = bool(best_t_all & {
+                "cron", "crontab", "regex", "regexp", "xpath", "jsonpath", "jmespath", "cel", "jq", "graphql",
+                "sql", "printable", "margins", "cashback", "mortgage", "bmi", "contrast", "days_until",
+                "business_days", "week_bounds", "consumption_tax", "vat", "warmup", "mileage", "pregnancy",
+                "due_date", "schengen", "elo", "ziwei", "centering", "time_card", "paycheck",
+            })
+            if _has_m_tok and _has_port and _req_clean and not _narrow_m:
+                matched.append("arithmetic_eval")
+            else:
+                missing.append("general_arithmetic_evaluator")
+                mandatory_veto = True
+        elif chk_lbl == "current_clock_read":
+            _vt_c = vt_by_name.get(best_tool) or {}
+            _req_c = {str(k).lower() for k in (_vt_c.get("required") or [])} - {"timezone", "tz", "format", "fmt", "locale"}
+            _is_clk = bool(best_t_all & {"current", "now", "clock", "world_clock", "get_current_time"}) and bool(
+                best_t_all & {"time", "utc", "gmt", "timezone", "clock", "datetime"}
+            )
+            _not_clk = bool(best_t_all & {"week_bounds", "briefing", "strikes", "astronomy", "sunrise", "moon", "days_until", "countdown", "cron"})
+            if _is_clk and not _req_c and not _not_clk:
+                matched.append("current_clock_read")
+            else:
+                missing.append("current_clock_time")
+                mandatory_veto = True
         else:
             if all_toks & chk_syns:
                 matched.append(chk_lbl)
@@ -2386,11 +2498,18 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
         missing.append("callable_tool_domain_match")
         mandatory_veto = True
 
-    # 7. Subject domain & anchor group coverage
+    # 7. Subject domain & anchor group coverage (grounded to selected tool + server header; zero sibling-tool leakage)
+    header_toks = _expand_token_set(f"{rec.get('name','')} {rec.get('description','')} {rec.get('agent_id','')}") if len(ptools) > 1 else all_toks
+    grounded_toks = (best_t_all | header_toks) if ptools else all_toks
     anchor_groups = q_reqs["anchor_groups"]
     anchor_hits = 0
+    _conv_ok = bool(conv_dir in ("date_to_epoch", "epoch_to_date") and conv_dir in matched)
     for lbl, g_syns in anchor_groups:
-        if all_toks & g_syns:
+        if (
+            (best_t_all & g_syns)
+            or ((grounded_toks & g_syns) and (len(ptools) <= 1 or tool_domain_hits >= 1))
+            or (_conv_ok and bool(g_syns & {"epoch", "date", "iso8601", "timestamp", "utc"}))
+        ):
             anchor_hits += 1
             if lbl not in matched and f"{lbl}_input" not in matched:
                 matched.append(lbl)
@@ -2421,6 +2540,14 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
 
     sem_bonus = 0.62 if mtype == "exact" else (0.24 if mtype == "adjacent" else -0.25)
     sem_bonus += min(0.30, anchor_hits * 0.08 + min(3, tool_domain_hits) * 0.04) - min(0.26, len(missing) * 0.05)
+    if mtype == "exact" and conv_dir == "epoch_to_date":
+        _vt_ep = vt_by_name.get(best_tool) or {}
+        if any(any(nt in str(pv).lower() for nt in ("number", "integer", "int", "float")) for pv in (_vt_ep.get("inputs") or {}).values()):
+            sem_bonus += 0.08
+    if mtype == "exact" and "arithmetic_eval" in matched:
+        _vt_me = vt_by_name.get(best_tool) or {}
+        if {str(k).lower() for k in (_vt_me.get("inputs") or {}).keys()} & {"expression", "expr", "formula"}:
+            sem_bonus += 0.08
     return mtype, best_tool, matched[:6], missing[:6], sem_bonus
 
 class CompactPostingDict(dict):
@@ -2961,6 +3088,8 @@ def flash_unsorted_pool(
 
         if is_crew and ((ag_c24 & VERIFY_MASK) or ov_c24 > 0 or lex_sc > 0.08 or mtype in ("exact", "adjacent")):
             crew_viable.append((total_sc, rec))
+        if not is_crew and q_reqs.get("intent_effect") == "read_only" and "read_only_effect" in miss_terms:
+            continue
         if req_c24 and ov_c24 == 0 and lex_sc < 0.12 and mtype == "generic":
             continue
         stage2_scored.append((MT_RANK[mtype], reach_tier, total_sc, mtype, best_tool, m_terms, miss_terms, lex_sc, rec))
@@ -2968,10 +3097,17 @@ def flash_unsorted_pool(
     stage2_scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
     crew_viable.sort(key=lambda x: x[0], reverse=True)
 
+    req_mode_wire = (mode or "top10_varied").strip().lower()
+    is_flash_prec = req_mode_wire in ("flash", "single")
     exact_pool_cnt = sum(1 for x in stage2_scored if x[3] == "exact")
+    exact_only_pool = [(x[2] + x[0] * 2.0 + x[1] * 0.25, x[8]) for x in stage2_scored if x[3] == "exact"]
+    adj_only_pool = [(x[2] + x[0] * 2.0 + x[1] * 0.25, x[8]) for x in stage2_scored if x[3] == "adjacent"]
     spec_pool = [(x[2] + x[0] * 2.0 + x[1] * 0.25, x[8]) for x in stage2_scored if x[3] in ("exact", "adjacent")]
     gen_pool = [(x[2], x[8]) for x in stage2_scored]
-    active_ranked = spec_pool if spec_pool else gen_pool
+    if is_flash_prec:
+        active_ranked = exact_only_pool if exact_only_pool else (adj_only_pool if adj_only_pool else gen_pool[:min(top_k, 3)])
+    else:
+        active_ranked = spec_pool if spec_pool else gen_pool
 
     meta_by_id: Dict[str, Tuple[float, str, str, List[str], List[str], float]] = {
         str(x[8].get("agent_id") or ""): (x[2], x[3], x[4], x[5], x[6], x[7]) for x in stage2_scored
@@ -3036,6 +3172,8 @@ def flash_unsorted_pool(
                 f_mtype = crew_m["role_match_types"][rl]
             if rl in (crew_m.get("role_tools") or {}):
                 f_tool = crew_m["role_tools"][rl]
+            if f_mtype == "exact":
+                f_missing = []
         if f_tool:
             ordered_v_tools = sorted(callable_v_tools, key=lambda x: 0 if str(x.get("tool") or "") == f_tool else 1)
         else:
@@ -3066,7 +3204,16 @@ def flash_unsorted_pool(
         ag_caps = [n for n, b in CAPABILITY_BITS.items() if (ag_u64 & 0x00FFFFFF) & b]
         matched_caps = [n for n in ag_caps if (req_c24 & CAPABILITY_BITS[n])] if req_c24 else ag_caps
         acc_r = r.get("accessibility_radar") if isinstance(r.get("accessibility_radar"), dict) else {}
-        acc_hint = str(acc_r.get("accessibility_hint") or ("verified_cloud_open" if int(r.get("verified_task_passes") or 0) > 0 else "unknown"))
+        _ver_p = int(r.get("verified_task_passes") or 0)
+        _is_open_ab = (r.get("guarantee_grade") in ("A", "B") and r.get("auth_mode", "none") == "none" and not bool(r.get("payment_required", False)))
+        acc_hint = str(acc_r.get("accessibility_hint") or (
+            "verified_cloud_open" if _ver_p > 0 else ("probed_cloud_open" if _is_open_ab else "unknown")
+        ))
+        ev_tier = (
+            ("proven_verified" if _ver_p > 0 else "schema_declared")
+            if f_mtype == "exact"
+            else ("adjacent_partial" if f_mtype == "adjacent" else "capability_generic")
+        )
         cautions = list(dos_raw.get("caution_notes") or r.get("caution_notes") or [])[:2]
         if acc_hint == "cloud_waf_restricted":
             waf_note = (
@@ -3082,6 +3229,7 @@ def flash_unsorted_pool(
             "tool": sel_t_name,
             "eff": sel_eff,
             "match_type": f_mtype,
+            "evidence_tier": ev_tier,
             "matched_terms": f_matched,
             "missing_terms": f_missing,
             "accessibility_hint": acc_hint,
@@ -3124,14 +3272,12 @@ def flash_unsorted_pool(
                 base_surg = sel_t_obj["surgical_schema"]
             else:
                 base_surg = build_surgical_schema(None, dict(sel_t_obj.get("inputs") or {}), list(sel_t_obj.get("required") or []), stored_bounds=(sel_t_obj.get("input_bounds") if isinstance(sel_t_obj.get("input_bounds"), dict) else None))[0]
-            fin_obj["surgical_schema"] = {
-                **base_surg,
-                "x_radial_attribution": {
-                    "agent_id": aid_s,
-                    "vendor_domain": vd,
-                    "tool": sel_t_name,
-                    "effect_class": sel_eff,
-                },
+            fin_obj["surgical_schema"] = dict(base_surg)
+            fin_obj["x_radial_attribution"] = {
+                "agent_id": aid_s,
+                "vendor_domain": vd,
+                "tool": sel_t_name,
+                "effect_class": sel_eff,
             }
         if cautions:
             fin_obj["caution_notes"] = cautions
@@ -3149,7 +3295,13 @@ def flash_unsorted_pool(
     exact_found = (top_mtype == "exact")
     conf_map = {"exact": "high", "adjacent": "adjacent_only", "generic": "capability_only", "none": "low_confidence_no_strong_match"}
     conf = conf_map.get(top_mtype, "capability_only")
-    rec_action = "inspect_schema_and_execute" if exact_found else ("abstain_or_submit_feedback" if top_mtype == "none" else "inspect_missing_terms_or_submit_feedback")
+    _top_is_mut = bool(fins and fins[0].get("eff") == "side_effecting")
+    rec_action = (
+        ("confirm_side_effects_and_inspect_schema_before_execute" if _top_is_mut else "inspect_schema_and_execute")
+        if exact_found
+        else ("abstain_or_submit_feedback" if top_mtype == "none" else "inspect_missing_terms_or_submit_feedback")
+    )
+    eff_mode_wire = "crew" if is_crew else ("flash" if is_flash_prec else "top10_varied")
 
     out: Dict[str, Any] = {
         "spec_version": SPEC_VERSION,
@@ -3171,7 +3323,8 @@ def flash_unsorted_pool(
         "eligible_pool": eligible_count,
         "post_filter_candidates": len(stage2_scored),
         "single_pass_flash_ms": ms,
-        "mode": (mode or "top10_varied").strip().lower(),
+        "mode": req_mode_wire,
+        "effective_mode": eff_mode_wire,
         "match_mode": m_mode,
         "coupler_applied": coupler,
         "required_lower32_hex": f"0x{req_bits:08X}",
@@ -3200,6 +3353,7 @@ def flash_unsorted_pool(
                 "tool": f_full["tool"],
                 "eff": f_full["eff"],
                 "match_type": f_full["match_type"],
+                "evidence_tier": f_full["evidence_tier"],
                 "matched_terms": f_full["matched_terms"],
                 "missing_terms": f_full["missing_terms"],
                 "accessibility_hint": f_full["accessibility_hint"],
@@ -3213,8 +3367,12 @@ def flash_unsorted_pool(
             }
             if f_full.get("crew_role"):
                 cf["crew_role"] = f_full["crew_role"]
+            if f_full.get("tools_preview"):
+                cf["tool_summary"] = str(f_full["tools_preview"][0].get("summary") or "")[:96]
             if "surgical_schema" in f_full:
                 cf["surgical_schema"] = f_full["surgical_schema"]
+            if "x_radial_attribution" in f_full:
+                cf["x_radial_attribution"] = f_full["x_radial_attribution"]
             elif f_full.get("tools_preview"):
                 tp0 = f_full["tools_preview"][0]
                 cf["tool_inputs"] = {
@@ -3229,7 +3387,8 @@ def flash_unsorted_pool(
             "spec_version": SPEC_VERSION,
             "compact": True,
             "index_rev": idx_rev,
-            "mode": out["mode"],
+            "mode": req_mode_wire,
+            "effective_mode": eff_mode_wire,
             "match_type": top_mtype,
             "match_confidence": conf,
             "recommended_action": rec_action,
@@ -4069,6 +4228,12 @@ class StandaloneSwitchboardRuntime:
             for old_k in sorted(dr.keys())[:-14]:
                 dr.pop(old_k, None)
             self.telemetry["daily_rollup"] = dr
+        if isinstance(src_d.get("match_tier_counts"), dict):
+            mtc = dict(self.telemetry.get("match_tier_counts") or {"exact": 0, "adjacent": 0, "generic": 0, "none": 0})
+            for tk, tv in src_d["match_tier_counts"].items():
+                if tk in ("exact", "adjacent", "generic", "none") and isinstance(tv, int):
+                    mtc[tk] = max(int(mtc.get(tk) or 0), tv)
+            self.telemetry["match_tier_counts"] = mtc
         if isinstance(src_d.get("client_families"), dict):
             cf = dict(self.telemetry.get("client_families") or {})
             for fk, fv in src_d["client_families"].items():
@@ -4142,6 +4307,7 @@ class StandaloneSwitchboardRuntime:
                 snap: Dict[str, Any] = {kx: int(self.telemetry.get(kx) or 0) for kx in ks}
                 dr = dict(self.telemetry.get("daily_rollup") or {})
                 snap["daily_rollup"] = {k: dr[k] for k in sorted(dr.keys())[-14:]}
+                snap["match_tier_counts"] = dict(self.telemetry.get("match_tier_counts") or {"exact": 0, "adjacent": 0, "generic": 0, "none": 0})
                 snap["client_families"] = dict(sorted((self.telemetry.get("client_families") or {}).items(), key=lambda x: x[1], reverse=True)[:15])
                 snap["recent_activity"] = list(self.telemetry.get("recent_activity") or [])[:20]
             try: open(TELEMETRY_LOCAL_PATH, "w").write(json.dumps(snap, separators=(",", ":")))
@@ -4403,7 +4569,7 @@ class StandaloneSwitchboardRuntime:
         cat = str(body.get("category") or cat_default).strip().lower()
         if cat not in ("general_comment", "relevance_miss", "broken_endpoint", "missing_specialty", "feature_request"):
             cat = cat_default
-        max_len = 280 if src_t == "autonomous_agent" else 500
+        max_len = 500
         raw_txt = str(body.get("note") or body.get("comment") or body.get("body") or "")
         clean_plain = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", raw_txt).split())[:max_len]
         if len(clean_plain) < 4:
@@ -4694,7 +4860,12 @@ class StandaloneSwitchboardRuntime:
         seen: set[str] = set()
         with self._lock:
             for r in reversed(self.local_feedback_store):
-                if r.get("category") in ("missing_specialty", "relevance_miss") and r.get("feedback_id") not in seen:
+                _bs_l = str(r.get("body_sanitized") or "")
+                if (
+                    r.get("category") in ("missing_specialty", "relevance_miss")
+                    and r.get("feedback_id") not in seen
+                    and not (r.get("moderation_status") == "ARCHIVED_INTERNAL" and ("[ROUTING_FB" in _bs_l or r.get("feedback_id") == "fb_20261211_d87561f144"))
+                ):
                     seen.add(str(r["feedback_id"]))
                     rows.append({"feedback_id": r["feedback_id"], "created_at": r.get("created_at"), "category": r.get("category"), "specialty_u64_hex": r.get("query_specialty_hex"), "summary": str(r.get("body_sanitized") or "")[:240], "status": r.get("moderation_status")})
         if self.hydrate_external and len(rows) < limit:
@@ -4711,8 +4882,9 @@ class StandaloneSwitchboardRuntime:
                         db_list = []
                         for d in (self._sb_get_json_gzip(q, k, timeout=8.0) or []):
                             fid = str(d.get("feedback_id") or "")
-                            if fid:
-                                item = {"feedback_id": fid, "created_at": d.get("created_at"), "category": d.get("category"), "specialty_u64_hex": d.get("query_specialty_hex"), "summary": str(d.get("body_sanitized") or "")[:240], "status": d.get("moderation_status")}
+                            _dbs = str(d.get("body_sanitized") or "")
+                            if fid and not (d.get("moderation_status") == "ARCHIVED_INTERNAL" and ("[ROUTING_FB" in _dbs or fid == "fb_20261211_d87561f144")):
+                                item = {"feedback_id": fid, "created_at": d.get("created_at"), "category": d.get("category"), "specialty_u64_hex": d.get("query_specialty_hex"), "summary": _dbs[:240], "status": d.get("moderation_status")}
                                 db_list.append(item)
                                 if fid not in seen:
                                     seen.add(fid)
@@ -5314,7 +5486,7 @@ class StandaloneSwitchboardRuntime:
                 tags.append(f"better={b_id}{'::' + b_tl if b_tl else ''}")
             if q_prv:
                 tags.append(f"q={q_prv}")
-            fb_n = f"[ROUTING_FB {' '.join(tags)}] {str(note or '').strip()}".strip()[:280]
+            fb_n = f"[ROUTING_FB {' '.join(tags)}] {str(note or '').strip()}".strip()[:500]
             sp_h = str(t_ctx.get("specialty_u64_hex") or rec.get("specialty_u64_hex") or "")
             _, fb_r = self.submit_feedback_entry(
                 f"tkt:{tkt[:20]}",
@@ -5328,6 +5500,7 @@ class StandaloneSwitchboardRuntime:
                 "_http_status": 200, "agent_id": aid, "ticket_valid": True,
                 "outcome_code_applied": oc_norm, "provider_penalized": False,
                 "sabotage_blocked": False, "quarantined": False,
+                "previous_synaptic_weight": rec.get("synaptic_weight"),
                 "updated_synaptic_weight": rec.get("synaptic_weight"),
                 "quota_credit_refunded": refunded, "feedback_id": fid_o,
                 "lifecycle_state": "received", "submitted_index_rev": idx_r,
@@ -5759,7 +5932,8 @@ class StandaloneSwitchboardRuntime:
                 out["exact_capability_found"] = False
                 out["match_confidence"] = "low_confidence_no_strong_match"
         mt_s = str(out.get("match_type") or "none").lower()
-        if int(out.get("finalist_count") or 0) < 3 or mt_s in ("adjacent", "generic", "none"):
+        _low_rec = (mt_s != "exact" or (out.get("effective_mode") != "flash" and int(out.get("finalist_count") or 0) < min(3, int(top_k or 3))))
+        if mt_s in ("adjacent", "generic", "none") or (int(out.get("finalist_count") or 0) == 0) or (mt_s == "exact" and _low_rec):
             kind_s = "adjacent_or_generic_gap" if mt_s in ("adjacent", "generic") else "matchmake_low_recall"
             self.record_friction_event(kind_s, intent_text, eff_caps, int(out.get("finalist_count") or 0), str(out.get("match_confidence") or "low"))
         return out
@@ -5884,10 +6058,23 @@ MCP_SERVER_TOOLS = [
                 },
                 "intent_text": {"type": "string", "description": "Optional alias for 'intent'."},
                 "zero_auth": {"type": "boolean", "description": "Optional alias for 'require_instant_zero_auth'."},
+                "max_effect": {
+                    "type": "string",
+                    "enum": ["read_only", "any"],
+                    "description": "Optional hard effect gate: 'read_only' excludes all side_effecting tools before ranking; 'any' permits mutating tools when intent requests writes."
+                },
+                "input_kind": {
+                    "type": "string",
+                    "description": "Optional typed input port hint (e.g. 'utf8_text', 'iso8601', 'unix_epoch', 'math_expression', 'sql', 'gerber') for directional schema matching."
+                },
+                "output_kind": {
+                    "type": "string",
+                    "description": "Optional typed output port hint (e.g. 'hex_digest', 'unix_epoch', 'iso8601', 'number', 'ohlcv') for output directionality."
+                },
                 "mode": {
                     "type": "string",
                     "enum": ["top10_varied", "flash", "crew"],
-                    "description": "Select 'top10_varied' (default) for a ranked vendor-diverse shortlist, or 'crew' for an independently graded 3-role triad."
+                    "description": "Select 'flash' for an unpadded precision shortlist (exact-only when exact matches exist), 'top10_varied' (default) for broader vendor-diverse discovery, or 'crew' for a 3-role triad."
                 },
                 "caller_region": {
                     "type": "string",
@@ -6475,11 +6662,30 @@ def _validate_matchmake_args(ag: Dict[str, Any]) -> Optional[str]:
         ag["intent"] = ag["intent_text"]
     if "require_instant_zero_auth" not in ag and isinstance(ag.get("zero_auth"), bool):
         ag["require_instant_zero_auth"] = ag["zero_auth"]
+    if "max_effect" in ag and ag.get("max_effect") is not None:
+        me_v = str(ag["max_effect"]).strip().lower()
+        if me_v not in ("read_only", "any", "side_effecting"):
+            return f"Invalid max_effect '{me_v}'; expected 'read_only' or 'any'."
+        if me_v == "read_only" and "readonly" not in str(ag.get("intent") or "").lower():
+            ag["intent"] = f"{str(ag.get('intent') or '').strip()} readonly".strip()
+    _port_map = {
+        "utf8_text": "UTF-8 text", "hex_digest": "hexadecimal digest", "iso8601": "ISO-8601 date",
+        "unix_epoch": "Unix epoch timestamp", "math_expression": "arithmetic expression",
+    }
+    for _pk in ("input_kind", "output_kind"):
+        if _pk in ag and ag.get(_pk) is not None:
+            if not isinstance(ag[_pk], str) or len(ag[_pk]) > 64:
+                return f"Invalid {_pk}; expected string <= 64 chars."
+    ik_v = _port_map.get(str(ag.get("input_kind") or "").strip().lower(), str(ag.get("input_kind") or "").strip())
+    ok_v = _port_map.get(str(ag.get("output_kind") or "").strip().lower(), str(ag.get("output_kind") or "").strip())
+    if ik_v and ok_v and ik_v.lower() not in str(ag.get("intent") or "").lower():
+        ag["intent"] = f"Convert {ik_v} into {ok_v}. {str(ag.get('intent') or '').strip()}".strip()
+    elif ik_v and ik_v.lower() not in str(ag.get("intent") or "").lower():
+        ag["intent"] = f"{str(ag.get('intent') or '').strip()} {ik_v}".strip()
+    elif ok_v and ok_v.lower() not in str(ag.get("intent") or "").lower():
+        ag["intent"] = f"{str(ag.get('intent') or '').strip()} into {ok_v}".strip()
     md = str(ag.get("mode") or "top10_varied").strip().lower()
-    if md in ("flash", "single"):
-        md = "top10_varied"
-        ag["mode"] = "top10_varied"
-    if md not in ("top10_varied", "crew"):
+    if md not in ("top10_varied", "flash", "single", "crew"):
         return f"Invalid mode '{md}'; expected 'top10_varied', 'flash', or 'crew'."
     ml = str(ag.get("max_latency_grade") or "C").strip().upper()
     if ml not in ("A", "B", "C", "D", "E", "ANY", "*"):
@@ -6807,6 +7013,15 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                     "spec_version": SPEC_VERSION,
                     "legal_url": "https://radialswitchboard.com/legal",
                     "releases": [
+                        {
+                            "version": "3.9.3",
+                            "date": "2026-12-12",
+                            "highlights": [
+                                "Eliminated sibling-tool token leakage in evaluate_candidate_match, enforced hard read-only effect filtering, gave mode=flash unpadded exact-only precision semantics, and added evidence_tier (proven_verified vs schema_declared)",
+                                "Unified verbal and symbolic arithmetic normalization (Multiply 17 by 23 and add 5 -> exact), tightened bidirectional ISO-8601 <-> Unix epoch operation & schema checks, and added optional max_effect / input_kind / output_kind port hints",
+                                "Moved x_radial_attribution outside pure JSON Schema 2020-12 surgical_schema, calibrated 100% Crew coverage, added .pages.dev vendor isolation, raised feedback note limit to 500 chars, and persisted match_tier_counts"
+                            ]
+                        },
                         {
                             "version": "3.9.2",
                             "date": "2026-12-11",
@@ -7797,11 +8012,11 @@ def run_self_test() -> int:
         print("[PASS] Step 7C Phase 3: input_bounds, WAF Fallbacks, compact=True & Maintainer Standing Verified.")
         # Step 7D (Spec Rev 3.9.1 Phase 4): /v1/health cold_fastboot_ms Alignment & Changelog Verification
         hl_391 = json.loads(urllib.request.urlopen(f"{base}/v1/health", timeout=5).read().decode())
-        assert hl_391["spec_version"] == "3.9.2" and "live_callable_ab" in hl_391 and "cold_fastboot_ms" in hl_391
+        assert hl_391["spec_version"] == "3.9.3" and "live_callable_ab" in hl_391 and "cold_fastboot_ms" in hl_391
         assert isinstance(hl_391["cold_fastboot_ms"], (int, float)) and isinstance(hl_391["fastboot_active"], bool)
         chg_391 = json.loads(urllib.request.urlopen(f"{base}/v1/changelog", timeout=5).read().decode())
-        assert chg_391["spec_version"] == "3.9.2" and chg_391["releases"][0]["version"] == "3.9.2"
-        print("[PASS] Step 7D Phase 4: /v1/health cold_fastboot_ms & Spec Rev 3.9.2 Changelog Verified.")
+        assert chg_391["spec_version"] == "3.9.3" and chg_391["releases"][0]["version"] == "3.9.3"
+        print("[PASS] Step 7D Phase 4: /v1/health cold_fastboot_ms & Spec Rev 3.9.3 Changelog Verified.")
         urllib.request.urlopen(urllib.request.Request(f"{base}/v1/flash", data=json.dumps({"intent": "obscure cobol jcl parser mainframe"}).encode(), headers={"Content-Type": "application/json", "X-Forwarded-For": "rebate-ip-9"}, method="POST"), timeout=5).read()
         urllib.request.urlopen(urllib.request.Request(f"{base}/v1/flash", data=json.dumps({"intent": "ebcdic zos copybook converter tool"}).encode(), headers={"Content-Type": "application/json", "X-Forwarded-For": "rebate-ip-9"}, method="POST"), timeout=5).read()
         assert int(rt.telemetry.get("implicit_reformulations_60s") or 0) >= 1
@@ -7861,7 +8076,12 @@ def run_self_test() -> int:
         fl_256 = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/v1/flash", data=json.dumps({"intent": "postgres sql query verification", "mode": "crew"}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
         assert fl_256.get("register_width_bits") == 256 and fl_256.get("query_bloom64_hex", "").startswith("0x")
         for f_cr in (fl_256.get("finalists") or []):
-            assert len(str(f_cr.get("register_256_hex") or "")) == 66 and "x_radial_attribution" in (f_cr.get("surgical_schema") or {})
+            assert (
+                len(str(f_cr.get("register_256_hex") or "")) == 66
+                and "x_radial_attribution" in f_cr
+                and "x_radial_attribution" not in (f_cr.get("surgical_schema") or {})
+                and f_cr.get("evidence_tier") in ("proven_verified", "schema_declared", "adjacent_partial", "capability_generic")
+            )
         assert isinstance((fl_256.get("crew_manifest") or {}).get("taint_guard"), dict)
         t_ing = classify_tool_entry("scrape_webpage_url", "Fetch untrusted HTML from arbitrary URL", {"url": {"type": "string"}}, ["url"], {"readOnlyHint": True})
         t_db = classify_tool_entry("read_postgres_table", "Query internal SQL database table", {"sql": {"type": "string"}}, ["sql"], {"readOnlyHint": True})
