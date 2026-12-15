@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Radial Switchboard &mdash; Live 256-Bit MCP Server Directory &amp; Zero-Hop Tool Matchmaker (Spec Rev 3.9.1)</title>
-<meta name="description" content="MglennP Radial Switchboard (Spec Rev 3.9.1): Live 256-bit 4-register MCP server directory &amp; zero-hop tool matchmaker (__LIVE_CALLABLE_AB__ verified zero-auth endpoints, multi-stage scout quorum, and Base USDC x402 V2)." />
+<title>Radial Switchboard &mdash; Live 256-Bit MCP Server Directory &amp; Zero-Hop Tool Matchmaker (Spec Rev 3.9.4)</title>
+<meta name="description" content="MglennP Radial Switchboard (Spec Rev 3.9.4): Live 256-bit 4-register MCP server directory &amp; zero-hop tool matchmaker (__LIVE_CALLABLE_AB__ verified zero-auth endpoints, multi-stage scout quorum, and Base USDC x402 V2)." />
 <link rel="canonical" href="https://radialswitchboard.com/" />
 <meta property="og:type" content="website" />
 <meta property="og:title" content="Radial Switchboard — Live 256-Bit MCP Server Directory &amp; Zero-Hop Tool Matchmaker" />
@@ -136,7 +136,7 @@ td.mono { font-family:var(--fm); font-size:0.74rem; }
 @media (max-width:980px) { .scoreboard-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } .hook-strip-grid, .controls-grid, .finalists-grid, .two-col-grid, .site-footer { grid-template-columns:1fr; } }
 @media (max-width:560px) { .scoreboard-grid { grid-template-columns:1fr; } }
 </style>
-<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"MglennP Radial Switchboard","applicationCategory":"DeveloperApplication","applicationSubCategory":"Dynamic MCP Server Router & Runtime Verifier","operatingSystem":"Cloud / Cross-Platform","softwareVersion":"3.8.2","url":"https://radialswitchboard.com/","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"MglennP Radial Switchboard","applicationCategory":"DeveloperApplication","applicationSubCategory":"Dynamic MCP Server Router & Runtime Verifier","operatingSystem":"Cloud / Cross-Platform","softwareVersion":"3.9.4","url":"https://radialswitchboard.com/","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}</script>
 </head>
 <body>
 <div class="app-shell">
@@ -144,7 +144,7 @@ td.mono { font-family:var(--fm); font-size:0.74rem; }
 <div class="brand-cluster">
 <span class="brand-dot" aria-hidden="true"></span>
 <span class="brand-title">MGLENNP RADIAL SWITCHBOARD</span>
-<span class="spec-pill" id="specVersionBadge">SPEC REV 3.5.7</span>
+<span class="spec-pill" id="specVersionBadge">SPEC REV 3.9.4</span>
 </div>
 <div class="topbar-right">
 <div class="contact-chip">
@@ -550,8 +550,8 @@ try {
 const resp = await fetch(apiUrl("/v1/health"));
 if (!resp.ok) throw new Error("HTTP " + resp.status);
 const data = await resp.json();
-badge.className = "conn-pill live"; badge.textContent = "LIVE US-EAST4 \u2022 SPEC " + (data.spec_version || "3.5.7");
-document.getElementById("specVersionBadge").textContent = "SPEC REV " + (data.spec_version || "3.5.7");
+badge.className = "conn-pill live"; badge.textContent = "LIVE US-EAST4 \u2022 SPEC " + (data.spec_version || "3.9.4");
+document.getElementById("specVersionBadge").textContent = "SPEC REV " + (data.spec_version || "3.9.4");
 const tel = data.telemetry || {};
 const mcp = Number(tel.mcp_jsonrpc_calls || 0), rest = Number(tel.rest_matchmake_calls || 0), bc = Number(tel.ai_beacon_discovery_pulls || 0), rm = Number(tel.room_handshakes_completed || 0);
 const realCalls = mcp + rest + rm;
@@ -645,7 +645,7 @@ const b1 = document.createElement("button"); b1.type = "button"; b1.className = 
 const b2 = document.createElement("button"); b2.type = "button"; b2.className = "btn btn-ghost"; b2.textContent = "Verify Outcome";
 b2.addEventListener("click", function(){ document.getElementById("outcomeAgentIdInput").value = it.agent_id || ""; document.getElementById("outcomeTicketInput").value = it.execution_ticket || ""; switchWorkspaceView("viewAppeals"); });
 bg.appendChild(b1); bg.appendChild(b2); tr.appendChild(ts); tr.appendChild(bg);
-card.appendChild(top); card.appendChild(m1); card.appendChild(m2); card.appendChild(tr); grid.appendChild(card);
+const m3 = document.createElement("div"); m3.className = "agent-meta-line"; m3.textContent = "Tool: " + (it.tool || "auto") + " | Tier: " + (it.evidence_tier || it.match_type || "observed") + " | Effect: " + (it.effect_class || it.eff || "read_only") + " | Fee: " + (it.fee_status || "no_fee_disclosed"); card.appendChild(top); card.appendChild(m1); card.appendChild(m2); card.appendChild(m3); card.appendChild(tr); grid.appendChild(card);
 });
 box.innerHTML = ""; box.appendChild(grid);
 }
@@ -768,7 +768,7 @@ syncCapsFromIntent(); renderCapabilityChips(); updateCouplerPreview(); renderSni
     fbBtn.addEventListener("click", async function(){
       const st = document.getElementById("fbStatusMsg");
       const note = (document.getElementById("fbBodyIn").value || "").trim();
-      if(note.length < 4){ st.textContent = "Min 4 chars."; return; }
+      if(/^fb_[a-zA-Z0-9_]+$/.test(note)){ try { const rs = await fetch(apiUrl("/v1/feedback/" + encodeURIComponent(note))); const rj = await rs.json(); st.textContent = rs.ok ? ("Receipt " + rj.feedback_id + ": " + (rj.moderation_status || "PENDING") + " (" + (rj.resolution_stage || rj.lifecycle_state || "received") + ")") : "Receipt not found."; } catch (_e) { st.textContent = "Lookup offline."; } return; } if(note.length < 4){ st.textContent = "Min 4 chars."; return; }
       try {
         const r = await fetch("/v1/feedback", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ display_handle:document.getElementById("fbHandleIn").value.trim(), category:document.getElementById("fbCatIn").value, note:note, website_url:document.getElementById("fbHpTrap").value }) });
         const j = await r.json();

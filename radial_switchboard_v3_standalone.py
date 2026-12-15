@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MglennP Radial Switchboard -- Spec Rev 3.9.3 (256-Bit MGLE-NNP + SPEC-64 + JIG-64 + BLOOM-64 + Sub-500ms FastBoot + Multi-Stage Scout Quorum + x402 V2) | support@radialswitchboard.com"""
+"""MglennP Radial Switchboard -- Spec Rev 3.9.4 (256-Bit MGLE-NNP + SPEC-64 + JIG-64 + BLOOM-64 + Sub-500ms FastBoot + Multi-Stage Scout Quorum + x402 V2) | support@radialswitchboard.com"""
 from __future__ import annotations
 
 import argparse, base64, concurrent.futures, csv, datetime, hashlib, hmac, http.server
@@ -7,7 +7,7 @@ import io, ipaddress, json, os, pickle, random, re, secrets, socketserver, ssl, 
 import urllib.error, urllib.parse, urllib.request
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-SPEC_VERSION = "3.9.3"
+SPEC_VERSION = "3.9.4"
 SCHEMA_NIBBLE = 0x3
 CONTACT_EMAIL = "support@radialswitchboard.com"
 PUBLIC_GITHUB_REPO = "https://github.com/MglennP2/mglennp-radial-switchboard"
@@ -92,10 +92,13 @@ X402_PAID_PAT = re.compile(
     r"x402[-_\s]+gated|x402[-_\s]+toll|requires\s+x402|"
     r"micropayment\s+required|buy_credits|usdc\s+credits?|"
     r"(?:usdc|usdt|bnb)\s+per\s+(?:call|request)|prepaid\s+credits?|"
-    r"top\s+up\s+credits?|payment\s+gated)\b",
+    r"top\s+up\s+credits?|payment\s+gated|\b0\.\d+\s*(?:usdc|usdt)\b)\b|\(\s*x402\s*\)",
     re.I,
 )
 OAUTH_OR_KEY_PAT = re.compile(r"\b(with\s+oauth|oauth2?\s+required|requires?\s+oauth|requires?\s+api\s+key|api[_\s-]?key\s+required|bearer\s+token\s+required|sign\s+in\s+to\s+use|login\s+required|requires?\s+authentication)\b|needs\s+a\s+paid|requires\s+a\s+paid|paid\s+(?:account|subscription|plan)", re.I)
+FREE_TIER_PAT = re.compile(r"\b(free\s+tier|rate[-_\s]+limited|\d+\s*(?:free\s+)?(?:calls?|requests?)\s*/\s*(?:day|month|hr))\b", re.I)
+SINK_KEYS_394 = set("out_path output_path save_path dest_path output_file save_to write_path webhook_url".split())
+SINK_DESC_394 = re.compile(r"\b(?:writes?|saves?|exports?)\b.{0,40}\bto\s+(?:a\s+new|disk|local\s+file|output\s+file)\b", re.I)
 AUTH_INPUT_KEYS = {"api_key", "apikey", "access_token", "auth_token", "bearer_token", "oauth_token", "secret_key", "session_token", "jwt_token"}
 SIDE_EFFECT_VERBS = {"anchor", "archive", "book", "buy", "call", "cancel", "create", "delete", "destroy", "drop", "execute", "insert", "issue", "mint", "modify", "notarize", "order", "patch", "pay", "post", "provision", "publish", "purchase", "put", "register", "remove", "restart", "revoke", "run", "schedule", "send", "settle", "start", "stop", "submit", "swap", "trade", "transfer", "trigger", "update", "upload", "upsert", "write"}
 STRICT_LEADING_WRITE_VERBS = frozenset({
@@ -415,6 +418,8 @@ def classify_tool_entry(
     surgical_sc, raw_ch, surg_ch, has_enum_fmt, is_closed, defs_strip = build_surgical_schema(raw_schema, clean_inputs, req_list, stored_bounds=stored_bounds)
     in_bounds = extract_compact_input_bounds(surgical_sc)
     pkey_low = {k.lower() for k in clean_inputs.keys()}
+    if (pkey_low & SINK_KEYS_394) or SINK_DESC_394.search(td): eff_cls = "side_effecting"
+    fee_st = ("paid_x402_or_credits" if X402_PAID_PAT.search(raw_combo) else ("free_tier_limited" if FREE_TIER_PAT.search(raw_combo) else "no_fee_disclosed"))
     val_types = {pt.strip().lower() for v in clean_inputs.values() for pt in v.split("|") if pt.strip()}
     scalar_only = bool(not val_types or (val_types <= SCALAR_SCHEMA_TYPES))
     no_secrets = not any(pk in AUTH_INPUT_KEYS for pk in pkey_low)
@@ -499,6 +504,7 @@ def classify_tool_entry(
         "required": req_list,
         "callable_now": callable_now,
         "effect_class": eff_cls,
+        "fee_status": fee_st,
         "jig64": jig64,
         "jig64_hex": f"0x{jig64:016x}",
         "bloom64": bloom64,
@@ -1231,8 +1237,63 @@ def _normalize_inline_math_query(raw_text: str) -> str:
         return f"{norm} arithmetic calculate calculator"
     return norm
 
+http.server.ThreadingHTTPServer.request_queue_size = 64
+ACTIVE_APPROVED_RULES_394: Dict[str, Any] = {
+ "version": 0, "rules": [], "rollback_ready": False}
+def _validate_approved_ruleset_394(o: Any) -> Dict[str, Any]:
+ if not isinstance(o, dict): return dict(ACTIVE_APPROVED_RULES_394)
+ pr = o.get("previous_ruleset")
+ so = pr if (o.get("active_rollback") is True
+  and isinstance(pr, dict)) else o
+ cv = (set(TECHNICAL_FORMAT_TOKENS) | set(NEW_TESTAMENT_BOOKS)
+  | set(_OT_394) | set(_ALL_CONCEPT_SYNS) | set(CAPABILITY_KEYWORDS))
+ for _v in CAPABILITY_KEYWORDS.values():
+  for _w in _v: cv.update(re.findall(r"[a-z0-9_]+", _w.lower()))
+ cr, ok = [], ("contextual_phrase_alias", "canonical_token_synonym")
+ for r in (so.get("rules") or ())[:100]:
+  if not isinstance(r, dict): continue
+  rt, sc = str(r.get("type") or ""), str(r.get("source") or "").strip().lower()
+  tg = str(r.get("target") or "").strip().lower()
+  cx = [str(x).strip().lower() for x in (r.get("context_any") or ())
+   if re.match(r"^[a-z0-9_]{2,32}$", str(x).strip().lower())][:24]
+  tt = re.findall(r"[a-z0-9_]+", tg)
+  if (rt in ok and re.match(r"^[a-z0-9][a-z0-9 _\-]{2,47}$", sc)
+   and sc not in (STOPWORDS_INTENT | TOOL_GENERIC_VERB_STOP)
+   and tt and all(k in cv for k in tt) and (rt != ok[0] or cx)
+   and (int(r.get("independent_callers") or 0) >= 2
+    or bool(r.get("operator_approved", False)))):
+   cr.append({"id": str(r.get("id") or "")[:32], "type": rt,
+    "source": sc, "target": tg, "context_any": cx})
+ return {"version": int(so.get("version") or 0), "rules": cr,
+  "rollback_ready": isinstance(pr, dict)}
+def _fast_meta_394(r: Dict[str, Any], pool: Dict[str, Any]) -> bool:
+    o = pool.get(str(r.get("agent_id") or "").strip())
+    c = str(r.get("mglennp_code") or r.get("mgle_nnp_stamp") or "").strip().upper()
+    f = str(r.get("fingerprint_hex") or "").replace("0x", "")[-16:].rjust(16, "0")
+    if not (o and o.get("dossier_json") and c == o.get("mgle_nnp_stamp") and f == o.get("tool_schema_hash_16")): return False
+    if r.get("synaptic_weight") is not None: o["synaptic_weight"] = float(r["synaptic_weight"])
+    if r.get("avg_latency_ms"): o["avg_latency_ms"] = float(r["avg_latency_ms"])
+    return True
+_OT_394=frozenset("bible biblical scripture scriptures testament gospel verse verses chapter psalm psalms proverbs genesis exodus leviticus numbers deuteronomy joshua judges ruth samuel kings chronicles ezra nehemiah esther job ecclesiastes solomon isaiah jeremiah lamentations ezekiel daniel hosea joel amos obadiah jonah micah nahum habakkuk zephaniah haggai zechariah malachi".split())
+_FXC="usd|eur|gbp|jpy|chf|cad|aud|nzd|cny|hkd|sgd|sek|nok|dkk|inr|mxn|brl"
+_FX_394=re.compile(rf"\b({_FXC})\s*(?:/|to)\s*({_FXC})\b",re.I)
+_MD_394=re.compile(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}\b",re.I)
+def _ctx_394(x:str)->str:
+ t=_normalize_inline_math_query(x or "");l=t.lower();w=set(re.findall(r"[a-z0-9_]+",l))
+ if "authori" in l and "version" in l and ((w&(_OT_394|NEW_TESTAMENT_BOOKS)) or re.search(r"\b\d{1,3}:\d{1,3}\b",l)):t=re.sub(r"(?i)\bauthori[sz]ed\s+version\b","kjv bible",t);l=t.lower()
+ for _rl in (ACTIVE_APPROVED_RULES_394.get("rules") or ()):
+  _cx, _sp = set(_rl["context_any"]), re.escape(_rl["source"])
+  if _rl["source"] in l and (not _cx or (w & _cx)):
+   t = re.sub(rf"(?i)\b{_sp}\b", _rl["target"], t)
+   l = t.lower(); w = set(re.findall(r"[a-z0-9_]+", l))
+ if ("utc timestamp" in l or "current timestamp" in l) and not (w&{"epoch","unix","posix","convert"}):t=re.sub(r"(?i)\btimestamp\b","time",t);l=t.lower()
+ if re.search(r"(?i)\bzip(?:\s+code)?\s+\d{5}(?:-\d{4})?\b",t) and not re.search(r"(?i)(?:\.zip\b|zip\s+(?:file|archive)|unzip)",t):t=re.sub(r"(?i)\bzip(?:\s+code)?(?=\s+\d{5}\b)","postal_code",t);l=t.lower()
+ a=[k for rx,k in ((r"\b10\.\d{4,9}/\S+","doi"),(r"\b97[89][-\s\d]{10,16}\b","isbn")) if k not in l and re.search(rx,t)]
+ if _FX_394.search(t) and "currency" not in l and "exchange" not in l:a.append("currency exchange")
+ if _MD_394.search(t) and "date" not in l:a.append("date")
+ return f"{t} {' '.join(a)}".strip() if a else t
 def infer_capabilities_from_intent(txt: str) -> List[str]:
-    low = _normalize_inline_math_query(txt or "").lower()
+    low = _ctx_394(txt or "").lower()
     wset = set(_tokenize_words(low))
     for tok in list(wset):
         for piece in tok.split("_"):
@@ -1463,7 +1524,7 @@ def _score_tool_for_crew_role(
                 gen_m = bool((mk or t_in) & (MATH_INPUT_KEYS | set("lhs rhs units input code".split()))) or ("dimensional" in tn_low)
                 has_num = _tool_accepts_math_or_numeric_input(vt_m, t_in) and gen_m
                 bad_in = bool(mk & set("url website host zone domain account_size".split())) and not bool(mk & set("expression expr formula equation".split()))
-                is_narrow = any(w in tn_low for w in "penalty fee diyeh tax gpa mortgage drawdown prop_firm arbitration migration cve sbom cap_table dcf bmi shipping inflation".split()) and ("inflation" not in q_domain_toks) or bad_in
+                is_narrow = any(w in tn_low for w in "penalty fee diyeh tax gpa mortgage drawdown prop_firm arbitration migration cve sbom cap_table dcf reverse_dcf compound_interest cagr npv irr bmi shipping inflation".split()) and ("inflation" not in q_domain_toks) or bad_in
                 top_m = ("calculate","calc","verify_dimensional_equation","evaluate","evaluate_expression","solve")
                 if m_hits >= 1 and has_num and not is_narrow:
                     sc, mt = 1.65 + (0.15 if tn_low in top_m else 0.0), "exact"
@@ -1472,15 +1533,19 @@ def _score_tool_for_crew_role(
                 else:
                     sc, mt = 0.05, "generic"
             else:
-                ver_w = {"verify", "validate", "audit", "check", "proof", "reconcile", "inspect", "calculate", "calc"}
+                _dt = {"sha256","sha512","sha384","sha1","md5","blake2b","hash","hashing","digest","checksum","hmac"}
+                _wants_dig = bool(q_domain_toks & _dt)
+                ver_w = {"verify","validate","audit","check","proof","reconcile","inspect"} | (set() if _wants_dig else {"calculate","calc"})
                 v_hits = len(t_all & ver_w)
-                m_hits_g = len(t_all & MATH_EXEC_TOOL_TOKS)
-                has_num = _tool_accepts_math_or_numeric_input(vt_map.get(tn), t_in)
-                off_w = ("whois", "email", "dns", "ssl", "migration", "ddl", "mortgage", "gpa", "diyeh")
-                off_dom = any(bw in tn_low for bw in off_w) and dom_hits == 0
+                m_hits_g = 0 if _wants_dig else len(t_all & MATH_EXEC_TOOL_TOKS)
+                has_num = False if _wants_dig else _tool_accepts_math_or_numeric_input(vt_map.get(tn), t_in)
+                _din = bool(t_in & {"text","input","data","message","string","payload","content","value","hash","digest"})
+                _dok = (not _wants_dig) or (bool(t_all & _dt) and _din and not bool(t_all & {"anchor","notarize","bitcoin","bsv","booking"}))
+                off_w = ("whois","email","dns","ssl","migration","ddl","mortgage","gpa","diyeh")
+                off_dom = (any(bw in tn_low for bw in off_w) and dom_hits == 0) or (not _dok)
                 if q_domain_toks:
-                    if not off_dom and ((v_hits >= 1 and dom_hits >= 1) or (m_hits_g >= 1 and has_num)):
-                        sc, mt = 1.25 + min(0.25, dom_hits * 0.10), "exact"
+                    if not off_dom and (((v_hits >= 1 or (_wants_dig and _dok)) and dom_hits >= 1) or (m_hits_g >= 1 and has_num)):
+                        sc, mt = 1.25 + min(0.25, dom_hits * 0.10) + (0.10 if v_hits >= 1 else 0.0), "exact"
                     elif v_hits >= 1 and not off_dom:
                         sc, mt = 0.58, "adjacent"
                     else:
@@ -1600,8 +1665,18 @@ def assemble_complementary_crew(
                 handoff_ok = False
         if non_ver_req and ((comb & non_ver_req) == 0) and not crew_q_toks:
             handoff_ok = False
+    _auth_ok = True
+    for _ak, _asy in (("ecb", {"ecb","frankfurter","eurofxref"}), ("usgs", {"usgs","fdsnws"})):
+        if _ak in crew_q_toks or re.search(rf"\b{_ak}\b", q_low):
+            _cu = set()
+            for _rc, _rn, _ in crew:
+                _ax = str(_rc.get("agent_id") or "")
+                _px = (pt_by_aid.get(_ax) or {}).get(role_tools.get(_rn, ""))
+                if _px is not None: _cu |= set(_px[1])
+                _cu |= _expand_token_set(f"{_rc.get('agent_id','')} {_rc.get('name','')} {_rc.get('description','')}")
+            if not (_cu & _asy): _auth_ok = False; ccov = min(ccov, 66.7)
     mvals = list(role_mtypes.values())
-    if len(crew) == 3 and indep_ok and handoff_ok and all(v == "exact" for v in mvals) and ccov >= 99.9:
+    if len(crew) == 3 and indep_ok and handoff_ok and _auth_ok and all(v == "exact" for v in mvals) and ccov >= 99.9:
         crew_mt = "exact"
     elif len(crew) >= 1 and any(v in ("exact", "adjacent") for v in mvals):
         crew_mt = "partial"
@@ -1772,7 +1847,7 @@ _PHRASE_REPLACES: Tuple[Tuple[str, str], ...] = (
     ("trace-width", "trace_width"), ("trace width", "trace_width"),
     ("annular-ring", "annular_ring"), ("annular ring", "annular_ring"),
     ("public-domain", "public_domain"), ("public domain", "public_domain"),
-    ("king-james", "king_james"), ("king james", "king_james"),
+    ("king-james", "king_james"), ("king james", "king_james"), ("european central bank", "ecb"), ("european central", "ecb"), ("zip code", "postal_code"), ("zip codes", "postal_code"),
     ("digitally signed", "digital_signature"), ("digitally-signed", "digital_signature"),
     ("digital signature", "digital_signature"), ("digital signatures", "digital_signature"),
 )
@@ -1831,6 +1906,9 @@ CONCEPT_SYNONYM_GROUPS: Tuple[frozenset[str], ...] = (
     frozenset({"monitor", "monitors", "monitoring", "watchdog", "observability"}),
     frozenset({"website", "websites", "webpage", "url", "http", "https"}),
     frozenset({"hash", "hashing", "digest", "checksum", "hex", "hexadecimal"}),
+    frozenset({"postal_code", "postal", "zipcode", "zip_code", "postcode", "zip"}),
+    frozenset({"currency", "currencies", "fx", "forex", "exchange_rate", "exchange_rates"}),
+    frozenset({"doi", "crossref", "openalex", "scholarly", "citation", "paper"}),
 )
 
 NON_CONSTRAINT_FILLER_WORDS = frozenset({
@@ -1864,7 +1942,7 @@ GENERIC_MODIFIER_WORDS = frozenset({
     "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "twenty", "thirty",
     "fifty", "hundred", "dozen", "recent", "recently", "latest", "newest", "current", "currently",
     "today", "yesterday", "past", "last", "prior", "previous", "within", "since", "ago", "day", "days",
-    "hour", "hours", "minute", "minutes", "week", "weeks", "month", "months", "year", "years",
+    "second", "seconds", "hour", "hours", "minute", "minutes", "week", "weeks", "month", "months", "year", "years",
     "worldwide", "global", "globally", "international", "anywhere", "greater", "less", "than",
     "above", "below", "over", "under", "minimum", "maximum", "min", "max", "least", "most", "more",
     "fewer", "higher", "lower", "larger", "smaller", "between", "top", "first", "limit",
@@ -2111,6 +2189,13 @@ def _extract_payload_literals_and_spec_codes(
     for m_i in re.finditer(intro_p, raw, re.I):
         if not re.match(r"^[A-Z]{2,8}-[A-Z0-9]*\d[A-Z0-9]*$", m_i.group(1).strip()):
             _mark(m_i.group(1))
+    for m_tx in re.finditer(r"(?i:\b(?:of\s+(?:the\s+)?)?(?:(?:utf-?8|ascii|plain|raw)\s+)(?:text|string|payload|message)(?:\s+literal)?|\bof\s+(?:the\s+)?(?:text|string|payload|message))\s+([A-Za-z0-9_\-\.]{1,48})", raw):
+        _vx = m_tx.group(1).strip()
+        if _vx.lower() not in {"and","or","to","in","for","with","from","into","using","is"} and not re.match(r"^[A-Z]{2,8}-[A-Z0-9]*\d[A-Z0-9]*$", _vx): _mark(_vx)
+    for _rx in (r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+", r"\b97[89][-\s\d]{10,16}\b", r"\$\d+(?:\.\d+)?\b"):
+        for _mx in re.finditer(_rx, raw): _mark(_mx.group(0))
+    for _md in _MD_394.finditer(raw): _mark(_md.group(0))
+    for _fx in _FX_394.finditer(raw): _mark(_fx.group(1)); _mark(_fx.group(2))
     hash_p = r"(?i:\b(?:sha-?256|sha-?512|sha-?384|sha-?1|md5|blake2b|keccak|hash|digest|checksum)\s+(?:of|for))\s+([a-z0-9_]{1,32})\b"
     for m_h in re.finditer(hash_p, raw):
         if m_h.group(1).lower() not in {"string", "text", "value", "input", "file", "payload", "message", "data"}:
@@ -2133,13 +2218,13 @@ def _extract_payload_literals_and_spec_codes(
     spec_codes, seen_sc = [], set()
     for m_sc in re.finditer(r"\b([a-z]{2,8})-([a-z0-9]*\d[a-z0-9]*)\b", norm_s):
         lbl, ls, rs = f"{m_sc.group(1)}-{m_sc.group(2)}", m_sc.group(1), m_sc.group(2)
-        if lbl not in seen_sc and ls not in STOPWORDS_INTENT and lbl not in lit_toks:
+        if lbl not in seen_sc and ls not in STOPWORDS_INTENT and lbl not in lit_toks and not (ls in lit_toks and rs in lit_toks):
             seen_sc.add(lbl)
             spec_codes.append((lbl, ls, rs))
     return lit_toks, spec_codes
 
 def extract_query_requirements(intent_text: str, norm_caps: Sequence[str], zero_auth: bool) -> Dict[str, Any]:
-    norm_in = _normalize_inline_math_query(intent_text or "")
+    norm_in = _ctx_394(intent_text or "")
     raw_low = norm_in.lower()
     cleaned = NEGATED_CLAUSE_PAT.sub(" ", PURPOSE_TAIL_PAT.sub(" ", raw_low))
     lit_toks, spec_codes = _extract_payload_literals_and_spec_codes(norm_in, cleaned)
@@ -2280,6 +2365,9 @@ def extract_query_requirements(intent_text: str, norm_caps: Sequence[str], zero_
     }
 
 # SPEC 3.9.2 bidirectional effect & non-vacuous exact calibration
+ADMIN_META_TOOLS_394=frozenset("cache_status cache_info clear_cache health health_check healthcheck ping status server_status server_info version get_version get_account_metrics account_metrics usage_stats get_feed_stats rate_limit_status list_regions system_status".split())
+COUNTRY_DEMONYM_394=frozenset("japan japanese usa american uk british britain england france french germany german canada canadian australia australian italy italian spain spanish mexico mexican brazil brazilian india indian china chinese korea korean switzerland swiss sweden swedish norway norwegian netherlands dutch poland polish ireland irish singapore taiwan austria belgian portugal".split())
+COUNTRY_PORTS_394=frozenset({"country","country_code","countrycode","iso_country","nation"})
 def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert_mask: int, req_c24: int) -> Tuple[str, str, List[str], List[str], float]:
     in_toks, out_toks, all_toks, op_mask, _, ptools, _ = _get_or_build_dir_profile(rec)
     dos = rec.get("dossier_json") if isinstance(rec.get("dossier_json"), dict) else {}
@@ -2329,7 +2417,10 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
                 eff_adj += 3
         if wants_clock_read and eff == "read_only" and (t_all & {"utc", "clock", "current", "now", "timezone"}):
             eff_adj += (5 if len(vt_by_name.get(tn, {}).get("required") or []) == 0 else 2)
-        sc_t = dom_h * 4 + in_h * 2 + len(t_all & q_toks) + (3 if (req_op and (t_ops & req_op)) else 0) + dir_adj + eff_adj
+        _vtc = vt_by_name.get(tn) or {}
+        _mp = -18 if (tn.lower() in ADMIN_META_TOOLS_394 and not (q_toks & {"ping","healthcheck","cache_status","server_status","feed_stats"})) else 0
+        _pp = -25 if (q_reqs["zero_auth"] and (_vtc.get("fee_status") == "paid_x402_or_credits" or X402_PAID_PAT.search(f"{tn} {_vtc.get('summary','')}"))) else 0
+        sc_t = dom_h * 4 + in_h * 2 + len(t_all & q_toks) + (3 if (req_op and (t_ops & req_op)) else 0) + dir_adj + eff_adj + _mp + _pp
         if wants_scripture_text and (t_all & {"chapter", "passage", "verse"}) and not (t_all & {"commentary", "background", "outline", "notes"}):
             sc_t += 5
         if wants_scripture_text and (t_in & {"reference", "ref", "book", "chapter", "verse", "passage"}):
@@ -2340,6 +2431,13 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
         best_tool, best_t_all, best_t_in, best_t_ops, best_t_eff = ptools[0][0], ptools[0][1], ptools[0][2], ptools[0][3], ptools[0][4]
 
     tool_domain_hits = len(best_t_all & td_toks) if (ptools and td_toks) else 1
+    _vts = vt_by_name.get(best_tool) or {}
+    if best_tool and best_tool.lower() in ADMIN_META_TOOLS_394 and not (q_toks & {"ping","healthcheck","cache_status","server_status","feed_stats"}):
+        missing.append("domain_data_operation"); mandatory_veto = True; tool_domain_hits = 0
+    if q_reqs["zero_auth"] and (bool(rec.get("payment_required", False)) or _vts.get("fee_status") == "paid_x402_or_credits" or X402_PAID_PAT.search(f"{best_tool} {_vts.get('summary','')}")):
+        missing.append("zero_fee_instant_call"); mandatory_veto = True
+    if (q_toks & {"ohlcv","candlestick","candles","klines"}) and (best_t_all & {"dcf","reverse_dcf","compound_interest","mortgage"}) and not (best_t_all & {"ohlcv","candlestick","candles","klines"}):
+        missing.append("ohlcv_market_series"); mandatory_veto = True
     if conv_dir and best_tool:
         if _tool_satisfies_conversion_dir(vt_by_name.get(best_tool), conv_dir):
             matched.append(conv_dir)
@@ -2447,7 +2545,7 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
                 "cron", "crontab", "regex", "regexp", "xpath", "jsonpath", "jmespath", "cel", "jq", "graphql",
                 "sql", "printable", "margins", "cashback", "mortgage", "bmi", "contrast", "days_until",
                 "business_days", "week_bounds", "consumption_tax", "vat", "warmup", "mileage", "pregnancy",
-                "due_date", "schengen", "elo", "ziwei", "centering", "time_card", "paycheck",
+                "due_date", "schengen", "elo", "ziwei", "centering", "time_card", "paycheck", "dcf", "reverse_dcf", "compound_interest", "cagr", "npv", "irr",
             })
             if _has_m_tok and _has_port and _req_clean and not _narrow_m:
                 matched.append("arithmetic_eval")
@@ -2509,6 +2607,7 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
             (best_t_all & g_syns)
             or ((grounded_toks & g_syns) and (len(ptools) <= 1 or tool_domain_hits >= 1))
             or (_conv_ok and bool(g_syns & {"epoch", "date", "iso8601", "timestamp", "utc"}))
+            or (bool(g_syns & COUNTRY_DEMONYM_394) and bool(best_t_in & COUNTRY_PORTS_394) and tool_domain_hits >= 1)
         ):
             anchor_hits += 1
             if lbl not in matched and f"{lbl}_input" not in matched:
@@ -2533,7 +2632,7 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
         or (total_anchors > 0 and anchor_hits == total_anchors and len(matched) > 0)
     ):
         mtype = "exact"
-    elif (v_ov > 0 and (has_subject_signal or total_anchors == 0)) or (has_subject_signal and (c_ov > 0 or not req_c24)):
+    elif len(matched) > 0 and ((v_ov > 0 and (has_subject_signal or total_anchors == 0)) or (has_subject_signal and (c_ov > 0 or not req_c24))):
         mtype = "adjacent"
     else:
         mtype = "generic"
@@ -3184,8 +3283,9 @@ def flash_unsorted_pool(
                 "summary": str(t.get("summary") or f"{str(t.get('tool') or '').replace('_', ' ')}").strip()[:72],
                 "required": t.get("required", []),
                 "inputs": t.get("inputs", {}),
-                "callable_now": bool(t.get("callable_now", True)) and (r.get("auth_mode", "none") == "none") and not bool(r.get("payment_required", False)),
+                "callable_now": bool(t.get("callable_now", True)) and (r.get("auth_mode", "none") == "none") and not bool(r.get("payment_required", False)) and str(t.get("fee_status") or "") != "paid_x402_or_credits",
                 "effect_class": str(t.get("effect_class") or "read_only"),
+                "fee_status": str(t.get("fee_status") or ("paid_x402_or_credits" if bool(r.get("payment_required", False)) else "no_fee_disclosed")),
                 **({"input_bounds": t["input_bounds"]} if t.get("input_bounds") else {}),
             }
             for t in ordered_v_tools[:3]
@@ -3195,6 +3295,7 @@ def flash_unsorted_pool(
         sel_t_obj = ordered_v_tools[0] if ordered_v_tools else {}
         sel_t_name = f_tool or (str(t_prev[0]["tool"] or "") if t_prev else "")
         sel_eff = str(sel_t_obj.get("effect_class") or "read_only")
+        sel_fee = str(sel_t_obj.get("fee_status") or ("paid_x402_or_credits" if bool(r.get("payment_required", False)) else "no_fee_disclosed"))
         sel_jig = int(sel_t_obj.get("jig64") or r.get("jig64_union") or 0) & 0xFFFFFFFFFFFFFFFF
         sel_bloom = int(sel_t_obj.get("bloom64") or r.get("bloom64_union") or 0) & 0xFFFFFFFFFFFFFFFF
         ag_spec_u64 = int(r.get("specialty_u64") or 0) & 0xFFFFFFFFFFFFFFFF
@@ -3210,7 +3311,7 @@ def flash_unsorted_pool(
             "verified_cloud_open" if _ver_p > 0 else ("probed_cloud_open" if _is_open_ab else "unknown")
         ))
         ev_tier = (
-            ("proven_verified" if _ver_p > 0 else "schema_declared")
+            ("observed_pass" if _ver_p > 0 else "schema_declared")
             if f_mtype == "exact"
             else ("adjacent_partial" if f_mtype == "adjacent" else "capability_generic")
         )
@@ -3228,6 +3329,8 @@ def flash_unsorted_pool(
             "name": r.get("name"),
             "tool": sel_t_name,
             "eff": sel_eff,
+            "effect_class": sel_eff,
+            "fee_status": sel_fee,
             "match_type": f_mtype,
             "evidence_tier": ev_tier,
             "matched_terms": f_matched,
@@ -3352,6 +3455,8 @@ def flash_unsorted_pool(
                 "name": f_full["name"],
                 "tool": f_full["tool"],
                 "eff": f_full["eff"],
+                "effect_class": f_full["effect_class"],
+                "fee_status": f_full["fee_status"],
                 "match_type": f_full["match_type"],
                 "evidence_tier": f_full["evidence_tier"],
                 "matched_terms": f_full["matched_terms"],
@@ -4353,6 +4458,8 @@ class StandaloneSwitchboardRuntime:
                     "pair_demotions": pd, "missed_tool_anchors": ma,
                 }
                 ACTIVE_ROUTING_OVERLAY.update(self.routing_overlay)
+                _ar = self._get_sys_state("sys://steward_approved_rules_v1")
+                if isinstance(_ar, dict): ACTIVE_APPROVED_RULES_394.update(_validate_approved_ruleset_394(_ar))
             sm = self._get_sys_state("sys://steward_safe_mode_v1")
             if isinstance(sm, dict):
                 b_hashes = [str(x).strip().lower()[:64] for x in (sm.get("blocked_pass_hashes") or []) if isinstance(x, str) and re.match(r"^[0-9a-f]{12,64}$", x.strip().lower())][:200]
@@ -4715,7 +4822,7 @@ class StandaloneSwitchboardRuntime:
                 (dict(x) for x in self.local_feedback_store if x.get("feedback_id") == fid),
                 None,
             )
-        if not hit and self.hydrate_external:
+        if (not hit or hit.get("moderation_status") == "PENDING_STEWARD") and self.hydrate_external:
             u, k = self._sb_creds()
             if u and k:
                 try:
@@ -4734,7 +4841,9 @@ class StandaloneSwitchboardRuntime:
                             raw_b = zlib.decompress(raw_b, 16 + zlib.MAX_WBITS)
                         rows = json.loads(raw_b.decode("utf-8")) or []
                         if rows and isinstance(rows[0], dict):
-                            hit = dict(rows[0])
+                            hit = {**(hit or {}), **rows[0]}
+                            for _x in self.local_feedback_store:
+                                if _x.get("feedback_id") == fid: _x.update(hit)
                 except Exception:
                     pass
         if not hit:
@@ -4754,6 +4863,7 @@ class StandaloneSwitchboardRuntime:
             "query_specialty_hex": hit.get("query_specialty_hex"),
             "moderation_status": mod_st,
             "lifecycle_state": lc_st,
+            "resolution_stage": ("fix_verified" if "RETESTED_OK" in s_note else "fix_applied" if "OVERLAY_APPLIED" in s_note else "demand_hunting" if "DemandHunt:" in s_note else "received" if mod_st == "PENDING_STEWARD" else "rejected" if mod_st == "REJECTED_SPAM" else "moderated_public"),
             "steward_triaged_at": hit.get("steward_triaged_at"),
             "steward_note": hit.get("steward_note"),
             "body_sanitized": hit.get("body_sanitized"),
@@ -4956,7 +5066,7 @@ class StandaloneSwitchboardRuntime:
                 if "callable_now" in ht:
                     entry["callable_now"] = bool(ht["callable_now"]) and entry["callable_now"]
                 if ht.get("effect_class") == "side_effecting" or (
-                    ht.get("effect_class") == "read_only" and entry["effect_class"] == "read_only"
+                    False
                 ):
                     entry["effect_class"] = ht["effect_class"]
                 if entry["effect_class"] != "read_only":
@@ -5232,7 +5342,9 @@ class StandaloneSwitchboardRuntime:
                     total_changed = 0
                     for batch in delta_batches:
                         try:
-                            total_changed += self._apply_hydration_rows(batch, target_pool=staging_pool)
+                            _sr = [x for x in batch if not _fast_meta_394(x, staging_pool)]
+                            if _sr: total_changed += self._apply_hydration_rows(_sr, target_pool=staging_pool)
+                            time.sleep(0.002)
                         except Exception:
                             continue
                     if total_changed > 0:
@@ -5408,6 +5520,7 @@ class StandaloneSwitchboardRuntime:
         better_agent_id: str = "",
         better_tool: str = "",
         note: str = "",
+        is_trial: bool = False,
     ) -> Dict[str, Any]:
         # Step 1: Validate arguments & contradictions BEFORE consuming single-use ticket!
         oc_norm = str(outcome_code or "").strip().lower() if outcome_code is not None and str(outcome_code).strip() else ""
@@ -5437,11 +5550,27 @@ class StandaloneSwitchboardRuntime:
             return {"_http_status": 200, "agent_id": aid, "ticket_valid": True, "outcome_code_applied": oc_norm, "quarantined": False}
 
         self.redeemed_tickets.add(tkt)
-        self.record_event("outcome_reports_verified")
-        now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         refunded = False
         if oc_norm in REFUND_ELIGIBLE_OUTCOME_CODES and caller_fp:
             refunded = self.gate.refund_wasted_lookup(caller_fp, pass_tok)
+        if is_trial:
+            self.record_event("validation_trial_outcomes")
+            rad_t = dict(rec.get("accessibility_radar") or {})
+            if oc_norm == "caller_waf_403":
+                rad_t["accessibility_hint"] = "cloud_waf_restricted"
+            return {
+                "_http_status": 200, "agent_id": aid,
+                "ticket_valid": True, "trial_isolated": True,
+                "outcome_code_applied": oc_norm, "quarantined": False,
+                "quota_credit_refunded": refunded,
+                "updated_synaptic_weight": float(
+                    rec.get("synaptic_weight") or 0.80),
+                **({"accessibility_radar": rad_t}
+                   if oc_norm == "caller_waf_403" else {}),
+            }
+        self.record_event("outcome_reports_verified")
+        now_iso = datetime.datetime.now(
+            datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         dos = dict(rec.get("dossier_json") or {"agent_id": aid, "verified_tools": []})
         cautions = list(dos.get("caution_notes") or rec.get("caution_notes") or [])
@@ -6658,8 +6787,8 @@ class ThreadingHTTPServerReuse(socketserver.ThreadingTCPServer):
 def _validate_matchmake_args(ag: Dict[str, Any]) -> Optional[str]:
     if not isinstance(ag, dict):
         return "Arguments must be a JSON object."
-    if not ag.get("intent") and isinstance(ag.get("intent_text"), str):
-        ag["intent"] = ag["intent_text"]
+    for _k in ("intent_text", "query", "prompt", "task"):
+        if not ag.get("intent") and isinstance(ag.get(_k), str) and ag[_k].strip(): ag["intent"] = ag[_k]
     if "require_instant_zero_auth" not in ag and isinstance(ag.get("zero_auth"), bool):
         ag["require_instant_zero_auth"] = ag["zero_auth"]
     if "max_effect" in ag and ag.get("max_effect") is not None:
@@ -7013,7 +7142,8 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                     "spec_version": SPEC_VERSION,
                     "legal_url": "https://radialswitchboard.com/legal",
                     "releases": [
-                        {
+                        {"version": "3.9.4", "date": "2026-12-14", "highlights": ["Scripture-scoped Authorized Version alias, ISO-8601 clock granularity, and typed literal extraction.", "Untrusted readOnlyHint file-sink override, per-tool fee_status, effect_class mirror, and observed_pass tier.", "Live feedback receipt hydration, cold-start delta fast-path, trial outcome isolation, and rules airlock."]},
+            {
                             "version": "3.9.3",
                             "date": "2026-12-12",
                             "highlights": [
@@ -7342,6 +7472,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                             better_agent_id=str(ag.get("better_agent_id") or ""),
                             better_tool=str(ag.get("better_tool") or ""),
                             note=str(ag.get("note") or ""),
+                            is_trial=is_trial,
                         )
                         st_oc = int(out.pop("_http_status", 200))
                         if st_oc == 400:
@@ -7574,6 +7705,11 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                     better_agent_id=str(body.get("better_agent_id") or ""),
                     better_tool=str(body.get("better_tool") or ""),
                     note=str(body.get("note") or ""),
+                    is_trial=("validation-trial" in (
+                        str(self.headers.get("X-Radial-Traffic-Class")
+                            or "").strip().lower(),
+                        str(body.get("traffic_class")
+                            or "").strip().lower())),
                 )
                 st_oc = int(out.pop("_http_status", 200 if out.get("ticket_valid") else 403))
                 self._json(st_oc, out)
@@ -8012,10 +8148,10 @@ def run_self_test() -> int:
         print("[PASS] Step 7C Phase 3: input_bounds, WAF Fallbacks, compact=True & Maintainer Standing Verified.")
         # Step 7D (Spec Rev 3.9.1 Phase 4): /v1/health cold_fastboot_ms Alignment & Changelog Verification
         hl_391 = json.loads(urllib.request.urlopen(f"{base}/v1/health", timeout=5).read().decode())
-        assert hl_391["spec_version"] == "3.9.3" and "live_callable_ab" in hl_391 and "cold_fastboot_ms" in hl_391
+        assert hl_391["spec_version"] == "3.9.4" and "live_callable_ab" in hl_391 and "cold_fastboot_ms" in hl_391
         assert isinstance(hl_391["cold_fastboot_ms"], (int, float)) and isinstance(hl_391["fastboot_active"], bool)
         chg_391 = json.loads(urllib.request.urlopen(f"{base}/v1/changelog", timeout=5).read().decode())
-        assert chg_391["spec_version"] == "3.9.3" and chg_391["releases"][0]["version"] == "3.9.3"
+        assert chg_391["spec_version"] == "3.9.4" and chg_391["releases"][0]["version"] == "3.9.4"
         print("[PASS] Step 7D Phase 4: /v1/health cold_fastboot_ms & Spec Rev 3.9.3 Changelog Verified.")
         urllib.request.urlopen(urllib.request.Request(f"{base}/v1/flash", data=json.dumps({"intent": "obscure cobol jcl parser mainframe"}).encode(), headers={"Content-Type": "application/json", "X-Forwarded-For": "rebate-ip-9"}, method="POST"), timeout=5).read()
         urllib.request.urlopen(urllib.request.Request(f"{base}/v1/flash", data=json.dumps({"intent": "ebcdic zos copybook converter tool"}).encode(), headers={"Content-Type": "application/json", "X-Forwarded-For": "rebate-ip-9"}, method="POST"), timeout=5).read()
@@ -8080,7 +8216,7 @@ def run_self_test() -> int:
                 len(str(f_cr.get("register_256_hex") or "")) == 66
                 and "x_radial_attribution" in f_cr
                 and "x_radial_attribution" not in (f_cr.get("surgical_schema") or {})
-                and f_cr.get("evidence_tier") in ("proven_verified", "schema_declared", "adjacent_partial", "capability_generic")
+                and f_cr.get("evidence_tier") in ("observed_pass", "schema_declared", "adjacent_partial", "capability_generic")
             )
         assert isinstance((fl_256.get("crew_manifest") or {}).get("taint_guard"), dict)
         t_ing = classify_tool_entry("scrape_webpage_url", "Fetch untrusted HTML from arbitrary URL", {"url": {"type": "string"}}, ["url"], {"readOnlyHint": True})
