@@ -1708,10 +1708,15 @@ def _apply_approved_rules_single_pass(
 def _fast_meta_394(r: Dict[str, Any], pool: Dict[str, Any]) -> bool:
     o = pool.get(str(r.get("agent_id") or "").strip())
     c = str(r.get("mglennp_code") or r.get("mgle_nnp_stamp") or "").strip().upper()
+    g = c[1:2] if len(c) >= 2 else "E"
+    if o is None and g not in ("A", "B"): return True
     f = str(r.get("fingerprint_hex") or "").replace("0x", "")[-16:].rjust(16, "0")
     if not (o and o.get("dossier_json") and c == o.get("mgle_nnp_stamp") and f == o.get("tool_schema_hash_16")): return False
     if r.get("synaptic_weight") is not None: o["synaptic_weight"] = float(r["synaptic_weight"])
     if r.get("avg_latency_ms"): o["avg_latency_ms"] = float(r["avg_latency_ms"])
+    if r.get("updated_at"):
+        o["last_audited_at"] = str(r["updated_at"])
+        o.pop("_audit_ts_cache", None)
     return True
 _OT_394=frozenset("bible biblical scripture scriptures testament gospel verse verses chapter psalm psalms proverbs genesis exodus leviticus numbers deuteronomy joshua judges ruth samuel kings chronicles ezra nehemiah esther job ecclesiastes solomon isaiah jeremiah lamentations ezekiel daniel hosea joel amos obadiah jonah micah nahum habakkuk zephaniah haggai zechariah malachi".split())
 _FXC="usd|eur|gbp|jpy|chf|cad|aud|nzd|cny|hkd|sgd|sek|nok|dkk|inr|mxn|brl"
@@ -10429,6 +10434,15 @@ def run_self_test() -> int:
         rec_fresh.pop("_audit_ts_cache", None)
         assert _compute_grade_a_audit_decay(rec_410)[1] >= 0.10
         assert _compute_grade_a_audit_decay(rec_fresh)[1] == 0.0
+        assert _fast_meta_394({"agent_id": "mcp://unpooled/d1", "mglennp_code": "CDCS-ZES"}, rt_t4.pool_by_id) is True
+        _reaud = dict(rec_410)
+        assert _fast_meta_394({
+            "agent_id": "mcp://io.p44/hb410",
+            "mglennp_code": _reaud["mgle_nnp_stamp"],
+            "fingerprint_hex": _reaud["tool_schema_hash_16"],
+            "updated_at": fresh_iso,
+        }, {"mcp://io.p44/hb410": _reaud}) is True
+        assert _compute_grade_a_audit_decay(_reaud)[1] == 0.0
         rt_t4.pool_by_id["mcp://io.p44/hb410"] = rec_410
         rt_t4.pool_by_id["mcp://io.p44/upfresh"] = rec_fresh
         rt_t4._rebuild_search_index_atomic()
