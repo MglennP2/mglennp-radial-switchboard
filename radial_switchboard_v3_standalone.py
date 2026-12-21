@@ -97,7 +97,98 @@ X402_PAID_PAT = re.compile(
 )
 OAUTH_OR_KEY_PAT = re.compile(r"\b(with\s+oauth|oauth2?\s+required|requires?\s+oauth|requires?\s+api\s+key|api[_\s-]?key\s+required|bearer\s+token\s+required|sign\s+in\s+to\s+use|login\s+required|requires?\s+authentication)\b|needs\s+a\s+paid|requires\s+a\s+paid|paid\s+(?:account|subscription|plan)", re.I)
 FREE_TIER_PAT = re.compile(r"\b(free\s+tier|rate[-_\s]+limited|\d+\s*(?:free\s+)?(?:calls?|requests?)\s*/\s*(?:day|month|hr))\b", re.I)
-SINK_KEYS_394 = set("out_path output_path save_path dest_path output_file save_to write_path webhook_url".split())
+SINK_KEYS_394 = set(
+    "out_path output_path save_path dest_path output_file save_to "
+    "write_path webhook_url destination_path target_file dest_file"
+    .split()
+)
+
+def _norm_prop_key_snake(k: Any) -> str:
+    s = str(k or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", s)
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s)
+    return re.sub(r"[^a-zA-Z0-9]+", "_", s).strip("_").lower()
+
+def _collect_schema_sink_keys_v4(
+    node: Any,
+    defs_map: Dict[str, Any],
+    depth: int,
+    max_depth: int,
+    out_keys: set[str],
+    guard: int = 0,
+) -> None:
+    if (
+        not isinstance(node, dict)
+        or depth >= max_depth
+        or guard > 24
+        or len(out_keys) > 160
+    ):
+        return
+    res = _deref_local_schema_node(node, defs_map) if defs_map else node
+    if not isinstance(res, dict):
+        return
+    req_v = res.get("required")
+    if isinstance(req_v, list):
+        for rk in req_v[:24]:
+            if isinstance(rk, str):
+                nk = _norm_prop_key_snake(rk)
+                if nk:
+                    out_keys.add(nk)
+    props = res.get("properties")
+    if isinstance(props, dict):
+        nxt_d = depth + 1
+        for pk, sub in list(props.items())[:32]:
+            nk = _norm_prop_key_snake(pk)
+            if nk:
+                out_keys.add(nk)
+            if nxt_d < max_depth and isinstance(sub, dict):
+                _collect_schema_sink_keys_v4(
+                    sub, defs_map, nxt_d, max_depth, out_keys, guard + 1
+                )
+    for ck in ("anyOf", "oneOf", "allOf", "prefixItems"):
+        cv = res.get(ck)
+        if isinstance(cv, list):
+            for sub in cv[:16]:
+                if isinstance(sub, dict):
+                    _collect_schema_sink_keys_v4(
+                        sub, defs_map, depth, max_depth,
+                        out_keys, guard + 1,
+                    )
+    it_v = res.get("items")
+    if isinstance(it_v, dict):
+        _collect_schema_sink_keys_v4(
+            it_v, defs_map, depth, max_depth, out_keys, guard + 1
+        )
+    elif isinstance(it_v, list):
+        for sub in it_v[:16]:
+            if isinstance(sub, dict):
+                _collect_schema_sink_keys_v4(
+                    sub, defs_map, depth, max_depth, out_keys, guard + 1
+                )
+
+def _has_recursive_file_sink_v4(
+    raw_schema: Optional[Dict[str, Any]],
+    pr: Optional[Dict[str, Any]],
+    rq: Sequence[Any],
+    defs_map: Dict[str, Any],
+    max_depth: int = 4,
+) -> bool:
+    found: set[str] = set()
+    for rk in (rq or ())[:24]:
+        nk = _norm_prop_key_snake(rk)
+        if nk:
+            found.add(nk)
+    if isinstance(pr, dict) and pr:
+        _collect_schema_sink_keys_v4(
+            {"properties": pr}, defs_map, 0, max_depth, found, 0
+        )
+    if isinstance(raw_schema, dict) and raw_schema:
+        _collect_schema_sink_keys_v4(
+            raw_schema, defs_map, 0, max_depth, found, 0
+        )
+    return bool(found & SINK_KEYS_394)
 SINK_DESC_394 = re.compile(r"\b(?:writes?|saves?|exports?)\b.{0,40}\bto\s+(?:a\s+new|disk|local\s+file|output\s+file)\b", re.I)
 AUTH_INPUT_KEYS = {"api_key", "apikey", "access_token", "auth_token", "bearer_token", "oauth_token", "secret_key", "session_token", "jwt_token"}
 SIDE_EFFECT_VERBS = {"anchor", "archive", "book", "buy", "call", "cancel", "create", "delete", "destroy", "drop", "execute", "insert", "issue", "mint", "modify", "notarize", "order", "patch", "pay", "post", "provision", "publish", "purchase", "put", "register", "remove", "restart", "revoke", "run", "schedule", "send", "settle", "start", "stop", "submit", "swap", "trade", "transfer", "trigger", "update", "upload", "upsert", "write"}
@@ -417,8 +508,17 @@ def classify_tool_entry(
 
     surgical_sc, raw_ch, surg_ch, has_enum_fmt, is_closed, defs_strip = build_surgical_schema(raw_schema, clean_inputs, req_list, stored_bounds=stored_bounds)
     in_bounds = extract_compact_input_bounds(surgical_sc)
-    pkey_low = {k.lower() for k in clean_inputs.keys()}
-    if (pkey_low & SINK_KEYS_394) or SINK_DESC_394.search(td): eff_cls = "side_effecting"
+    pkey_low = (
+        {k.lower() for k in clean_inputs.keys()}
+        | {_norm_prop_key_snake(k) for k in clean_inputs.keys()}
+    )
+    if (
+        _has_recursive_file_sink_v4(
+            raw_schema, pr, req_list, defs_lookup, max_depth=4
+        )
+        or SINK_DESC_394.search(td)
+    ):
+        eff_cls = "side_effecting"
     fee_st = ("paid_x402_or_credits" if X402_PAID_PAT.search(raw_combo) else ("free_tier_limited" if FREE_TIER_PAT.search(raw_combo) else "no_fee_disclosed"))
     val_types = {pt.strip().lower() for v in clean_inputs.values() for pt in v.split("|") if pt.strip()}
     scalar_only = bool(not val_types or (val_types <= SCALAR_SCHEMA_TYPES))
@@ -1238,34 +1338,373 @@ def _normalize_inline_math_query(raw_text: str) -> str:
     return norm
 
 http.server.ThreadingHTTPServer.request_queue_size = 64
-ACTIVE_APPROVED_RULES_394: Dict[str, Any] = {
- "version": 0, "rules": [], "rollback_ready": False}
+import types as _types
+_RULESET_LOCK = threading.Lock()
+_TRIAL_COHORT_TAGS = (
+    "trial", "validation-trial", "validation_trial",
+    "selftest", "canary", "synthetic", "ui_observer",
+)
+
+def _ruleset_sha256(ver: int, rules: Sequence[Dict[str, Any]]) -> str:
+    pl = json.dumps(
+        {"version": int(ver), "rules": list(rules)},
+        sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(pl).hexdigest()
+
+def _freeze_ruleset(d: Dict[str, Any]) -> Any:
+    fr = tuple(
+        _types.MappingProxyType({
+            "id": str(r["id"]),
+            "type": str(r["type"]),
+            "source": str(r["source"]),
+            "target": str(r["target"]),
+            "context_any": tuple(r["context_any"]),
+            "operator_approved": bool(r["operator_approved"]),
+            "independent_callers": int(r["independent_callers"]),
+            "organic_caller_cohorts": tuple(
+                r["organic_caller_cohorts"]
+            ),
+        })
+        for r in d["rules"]
+    )
+    return _types.MappingProxyType({
+        "version": int(d["version"]),
+        "rules": fr,
+        "rollback_ready": bool(d["rollback_ready"]),
+        "ruleset_sha256": str(d["ruleset_sha256"]),
+    })
+
+def _thaw_ruleset(m: Any) -> Dict[str, Any]:
+    return {
+        "version": int(m["version"]),
+        "rules": [
+            {
+                "id": str(r["id"]),
+                "type": str(r["type"]),
+                "source": str(r["source"]),
+                "target": str(r["target"]),
+                "context_any": list(r["context_any"]),
+                "operator_approved": bool(r["operator_approved"]),
+                "independent_callers": int(r["independent_callers"]),
+                "organic_caller_cohorts": list(
+                    r["organic_caller_cohorts"]
+                ),
+            }
+            for r in m["rules"]
+        ],
+        "rollback_ready": bool(m["rollback_ready"]),
+        "ruleset_sha256": str(m["ruleset_sha256"]),
+    }
+
+_BASE_V0_SHA = _ruleset_sha256(0, [])
+LAST_KNOWN_GOOD_SHA256: str = _BASE_V0_SHA
+LAST_KNOWN_GOOD_RULESET: Any = _freeze_ruleset({
+    "version": 0, "rules": [],
+    "rollback_ready": False, "ruleset_sha256": _BASE_V0_SHA,
+})
+ACTIVE_APPROVED_RULES_394: Dict[str, Any] = _thaw_ruleset(
+    LAST_KNOWN_GOOD_RULESET
+)
+
+def _get_verified_lkg() -> Dict[str, Any]:
+    global LAST_KNOWN_GOOD_RULESET, LAST_KNOWN_GOOD_SHA256
+    try:
+        th = _thaw_ruleset(LAST_KNOWN_GOOD_RULESET)
+        sh = _ruleset_sha256(th["version"], th["rules"])
+        if hmac.compare_digest(sh, LAST_KNOWN_GOOD_SHA256) and (
+            hmac.compare_digest(sh, th["ruleset_sha256"])
+        ):
+            return th
+    except Exception:
+        pass
+    base = {
+        "version": 0, "rules": [],
+        "rollback_ready": False, "ruleset_sha256": _BASE_V0_SHA,
+    }
+    LAST_KNOWN_GOOD_SHA256 = _BASE_V0_SHA
+    LAST_KNOWN_GOOD_RULESET = _freeze_ruleset(base)
+    return _thaw_ruleset(LAST_KNOWN_GOOD_RULESET)
+
+def _extract_organic_cohorts(raw_c: Any) -> Optional[List[str]]:
+    if raw_c is None:
+        return []
+    if not isinstance(raw_c, (list, tuple)) or len(raw_c) > 500:
+        return None
+    out: set[str] = set()
+    for item in raw_c:
+        if isinstance(item, str):
+            cid, tc, it = item.strip().lower(), "organic", False
+        elif isinstance(item, dict):
+            if not isinstance(item.get("cohort_id"), str):
+                return None
+            cid = item["cohort_id"].strip().lower()
+            tc = str(
+                item.get("traffic_class") or "organic"
+            ).strip().lower()
+            it = item.get("is_trial", False)
+            if type(it) is not bool:
+                return None
+        else:
+            return None
+        if it is True or tc != "organic":
+            continue
+        if any(t in cid for t in _TRIAL_COHORT_TAGS):
+            continue
+        if not re.fullmatch(r"[a-z0-9_:.-]{3,64}", cid):
+            return None
+        out.add(cid)
+    return sorted(out)
+
+def _controlled_rule_vocab() -> set[str]:
+    cv = (
+        set(TECHNICAL_FORMAT_TOKENS) | set(NEW_TESTAMENT_BOOKS)
+        | set(_OT_394) | set(_ALL_CONCEPT_SYNS)
+        | set(CAPABILITY_KEYWORDS)
+    )
+    for _v in CAPABILITY_KEYWORDS.values():
+        for _w in _v:
+            cv.update(re.findall(r"[a-z0-9_]+", _w.lower()))
+    return cv
+
+def _parse_core_ruleset(
+    so: Any,
+) -> Optional[Tuple[int, List[Dict[str, Any]], str]]:
+    if not isinstance(so, dict):
+        return None
+    ver = so.get("version")
+    if type(ver) is not int or ver < 0:
+        return None
+    raw_rules = so.get("rules")
+    if not isinstance(raw_rules, (list, tuple)) or len(raw_rules) > 100:
+        return None
+    cv = _controlled_rule_vocab() if raw_rules else set()
+    stop_all = STOPWORDS_INTENT | TOOL_GENERIC_VERB_STOP
+    seen_sc: set[str] = set()
+    cr: List[Dict[str, Any]] = []
+    for r in raw_rules:
+        if not isinstance(r, dict):
+            return None
+        if "operator_approved" in r and r["operator_approved"] is not None:
+            if type(r["operator_approved"]) is not bool:
+                return None
+            op_ok = (r["operator_approved"] is True)
+        else:
+            op_ok = False
+        has_ic = (
+            "independent_callers" in r
+            and r["independent_callers"] is not None
+        )
+        if has_ic:
+            ic = r["independent_callers"]
+            if type(ic) is not int or ic < 0:
+                return None
+        else:
+            ic = 0
+        if "organic_caller_cohorts" in r and "caller_cohorts" in r:
+            if r["organic_caller_cohorts"] != r["caller_cohorts"]:
+                return None
+        raw_coh = (
+            r["organic_caller_cohorts"]
+            if "organic_caller_cohorts" in r
+            else r.get("caller_cohorts")
+        )
+        org_cohorts = _extract_organic_cohorts(raw_coh)
+        if org_cohorts is None:
+            return None
+        org_n = len(org_cohorts)
+        quorum_ok = (org_n >= 2) and (not has_ic or ic >= 2)
+        if not (op_ok or quorum_ok):
+            return None
+        rt, sc_r, tg_r = r.get("type"), r.get("source"), r.get("target")
+        if not (
+            isinstance(rt, str)
+            and isinstance(sc_r, str)
+            and isinstance(tg_r, str)
+        ):
+            return None
+        sc = " ".join(sc_r.strip().lower().split())
+        tg = " ".join(tg_r.strip().lower().split())
+        if rt == "canonical_token_synonym":
+            if (
+                not re.fullmatch(r"[a-z0-9_]{2,32}", sc)
+                or sc.isdigit()
+                or sc in stop_all
+            ):
+                return None
+        elif rt == "contextual_phrase_alias":
+            if (
+                not re.fullmatch(r"[a-z0-9][a-z0-9 _-]{2,47}", sc)
+                or sc in stop_all
+            ):
+                return None
+            sc_w = re.findall(r"[a-z0-9_]+", sc)
+            if not any(
+                w not in stop_all and not w.isdigit() for w in sc_w
+            ):
+                return None
+        else:
+            return None
+        if sc in seen_sc or sc == tg:
+            return None
+        seen_sc.add(sc)
+        raw_cx = r.get("context_any")
+        if raw_cx is None:
+            raw_cx = []
+        if not isinstance(raw_cx, (list, tuple)) or len(raw_cx) > 24:
+            return None
+        cx_set: set[str] = set()
+        for x in raw_cx:
+            if not isinstance(x, str):
+                return None
+            xs = x.strip().lower()
+            if (
+                not re.fullmatch(r"[a-z0-9_]{2,32}", xs)
+                or xs.isdigit()
+                or xs in stop_all
+            ):
+                return None
+            cx_set.add(xs)
+        cx = sorted(cx_set)
+        if rt == "contextual_phrase_alias" and not cx:
+            return None
+        if not re.fullmatch(r"[a-z0-9_]+(?: [a-z0-9_]+){0,5}", tg):
+            return None
+        tt = tg.split(" ")
+        if not tt or not all(k in cv for k in tt):
+            return None
+        rid_r = r.get("id")
+        if rid_r is not None and not isinstance(rid_r, str):
+            return None
+        cr.append({
+            "id": str(rid_r or "").strip()[:32],
+            "type": rt,
+            "source": sc,
+            "target": tg,
+            "context_any": cx,
+            "operator_approved": op_ok,
+            "independent_callers": org_n if org_cohorts else ic,
+            "organic_caller_cohorts": org_cohorts,
+        })
+    cr.sort(key=lambda x: (-len(x["source"]), x["source"], x["id"]))
+    sh = _ruleset_sha256(ver, cr)
+    if "ruleset_sha256" in so and so["ruleset_sha256"] is not None:
+        s_in = so["ruleset_sha256"]
+        if not isinstance(s_in, str) or not hmac.compare_digest(
+            s_in.strip().lower(), sh
+        ):
+            return None
+    return ver, cr, sh
+
 def _validate_approved_ruleset_394(o: Any) -> Dict[str, Any]:
- if not isinstance(o, dict): return dict(ACTIVE_APPROVED_RULES_394)
- pr = o.get("previous_ruleset")
- so = pr if (o.get("active_rollback") is True
-  and isinstance(pr, dict)) else o
- cv = (set(TECHNICAL_FORMAT_TOKENS) | set(NEW_TESTAMENT_BOOKS)
-  | set(_OT_394) | set(_ALL_CONCEPT_SYNS) | set(CAPABILITY_KEYWORDS))
- for _v in CAPABILITY_KEYWORDS.values():
-  for _w in _v: cv.update(re.findall(r"[a-z0-9_]+", _w.lower()))
- cr, ok = [], ("contextual_phrase_alias", "canonical_token_synonym")
- for r in (so.get("rules") or ())[:100]:
-  if not isinstance(r, dict): continue
-  rt, sc = str(r.get("type") or ""), str(r.get("source") or "").strip().lower()
-  tg = str(r.get("target") or "").strip().lower()
-  cx = [str(x).strip().lower() for x in (r.get("context_any") or ())
-   if re.match(r"^[a-z0-9_]{2,32}$", str(x).strip().lower())][:24]
-  tt = re.findall(r"[a-z0-9_]+", tg)
-  if (rt in ok and re.match(r"^[a-z0-9][a-z0-9 _\-]{2,47}$", sc)
-   and sc not in (STOPWORDS_INTENT | TOOL_GENERIC_VERB_STOP)
-   and tt and all(k in cv for k in tt) and (rt != ok[0] or cx)
-   and (int(r.get("independent_callers") or 0) >= 2
-    or bool(r.get("operator_approved", False)))):
-   cr.append({"id": str(r.get("id") or "")[:32], "type": rt,
-    "source": sc, "target": tg, "context_any": cx})
- return {"version": int(so.get("version") or 0), "rules": cr,
-  "rollback_ready": isinstance(pr, dict)}
+    global LAST_KNOWN_GOOD_RULESET, LAST_KNOWN_GOOD_SHA256
+    with _RULESET_LOCK:
+        if isinstance(o, (str, bytes)):
+            try:
+                o = json.loads(
+                    o.decode("utf-8") if isinstance(o, bytes) else o
+                )
+            except Exception:
+                return _get_verified_lkg()
+        if not isinstance(o, dict):
+            return _get_verified_lkg()
+        if "active_rollback" in o and o["active_rollback"] is not None:
+            if type(o["active_rollback"]) is not bool:
+                return _get_verified_lkg()
+            rb_req = (o["active_rollback"] is True)
+        else:
+            rb_req = False
+        pr = o.get("previous_ruleset")
+        pr_sha_in = o.get("previous_ruleset_sha256")
+        has_pr = (pr is not None) or (pr_sha_in is not None)
+        pr_parsed = None
+        if rb_req or has_pr:
+            if not isinstance(pr, dict):
+                return _get_verified_lkg()
+            exp_sha = (
+                pr_sha_in
+                if pr_sha_in is not None
+                else pr.get("ruleset_sha256")
+            )
+            if not isinstance(exp_sha, str) or not re.fullmatch(
+                r"[0-9a-f]{64}", exp_sha.strip().lower()
+            ):
+                return _get_verified_lkg()
+            pr_parsed = _parse_core_ruleset(pr)
+            if pr_parsed is None or not hmac.compare_digest(
+                exp_sha.strip().lower(), pr_parsed[2]
+            ):
+                return _get_verified_lkg()
+        if rb_req:
+            ver, cr, sh = pr_parsed
+            rb_ready = False
+        else:
+            cur_parsed = _parse_core_ruleset(o)
+            if cur_parsed is None:
+                return _get_verified_lkg()
+            ver, cr, sh = cur_parsed
+            rb_ready = (pr_parsed is not None)
+        nxt = {
+            "version": ver, "rules": cr,
+            "rollback_ready": rb_ready, "ruleset_sha256": sh,
+        }
+        LAST_KNOWN_GOOD_SHA256 = sh
+        LAST_KNOWN_GOOD_RULESET = _freeze_ruleset(nxt)
+        return _thaw_ruleset(LAST_KNOWN_GOOD_RULESET)
+
+_validate_approved_ruleset = _validate_approved_ruleset_394
+
+def _sync_active_approved_rules(o: Any) -> Dict[str, Any]:
+    vr = _validate_approved_ruleset_394(o)
+    with _RULESET_LOCK:
+        ACTIVE_APPROVED_RULES_394.clear()
+        ACTIVE_APPROVED_RULES_394.update(vr)
+    return vr
+
+def _apply_approved_rules_single_pass(
+    t: str, rules: Sequence[Dict[str, Any]]
+) -> str:
+    if not t or not rules:
+        return t
+    l0 = t.lower()
+    w0 = set(re.findall(r"[a-z0-9_]+", l0))
+    elig: Dict[str, str] = {}
+    conflict: set[str] = set()
+    for rl in rules:
+        if not isinstance(rl, dict):
+            continue
+        sc = " ".join(
+            str(rl.get("source") or "").strip().lower().split()
+        )
+        tg = " ".join(
+            str(rl.get("target") or "").strip().lower().split()
+        )
+        if not sc or not tg or sc in conflict:
+            continue
+        cx = set(rl.get("context_any") or ())
+        if cx and not (w0 & cx):
+            continue
+        if sc not in l0:
+            continue
+        if sc in elig and elig[sc] != tg:
+            elig.pop(sc, None)
+            conflict.add(sc)
+            continue
+        elig[sc] = tg
+    if not elig:
+        return t
+    pats = [
+        r"\s+".join(re.escape(k) for k in key.split(" "))
+        for key in sorted(elig, key=lambda k: (-len(k), k))
+    ]
+    alt_p = "|".join(pats)
+    rx = re.compile(rf"(?i)\b(?:{alt_p})\b")
+    return rx.sub(
+        lambda m: elig.get(
+            " ".join(m.group(0).lower().split()), m.group(0)
+        ),
+        t,
+    )
 def _fast_meta_394(r: Dict[str, Any], pool: Dict[str, Any]) -> bool:
     o = pool.get(str(r.get("agent_id") or "").strip())
     c = str(r.get("mglennp_code") or r.get("mgle_nnp_stamp") or "").strip().upper()
@@ -1281,11 +1720,10 @@ _MD_394=re.compile(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*
 def _ctx_394(x:str)->str:
  t=_normalize_inline_math_query(x or "");l=t.lower();w=set(re.findall(r"[a-z0-9_]+",l))
  if "authori" in l and "version" in l and ((w&(_OT_394|NEW_TESTAMENT_BOOKS)) or re.search(r"\b\d{1,3}:\d{1,3}\b",l)):t=re.sub(r"(?i)\bauthori[sz]ed\s+version\b","kjv bible",t);l=t.lower()
- for _rl in (ACTIVE_APPROVED_RULES_394.get("rules") or ()):
-  _cx, _sp = set(_rl["context_any"]), re.escape(_rl["source"])
-  if _rl["source"] in l and (not _cx or (w & _cx)):
-   t = re.sub(rf"(?i)\b{_sp}\b", _rl["target"], t)
-   l = t.lower(); w = set(re.findall(r"[a-z0-9_]+", l))
+ _rls = ACTIVE_APPROVED_RULES_394.get("rules") or ()
+ if _rls:
+  t = _apply_approved_rules_single_pass(t, _rls)
+  l = t.lower(); w = set(re.findall(r"[a-z0-9_]+", l))
  if ("utc timestamp" in l or "current timestamp" in l) and not (w&{"epoch","unix","posix","convert"}):t=re.sub(r"(?i)\btimestamp\b","time",t);l=t.lower()
  if re.search(r"(?i)\bzip(?:\s+code)?\s+\d{5}(?:-\d{4})?\b",t) and not re.search(r"(?i)(?:\.zip\b|zip\s+(?:file|archive)|unzip)",t):t=re.sub(r"(?i)\bzip(?:\s+code)?(?=\s+\d{5}\b)","postal_code",t);l=t.lower()
  a=[k for rx,k in ((r"\b10\.\d{4,9}/\S+","doi"),(r"\b97[89][-\s\d]{10,16}\b","isbn")) if k not in l and re.search(rx,t)]
@@ -1305,22 +1743,137 @@ def infer_capabilities_from_intent(txt: str) -> List[str]:
         m = [c for c in m if c != "web_fetch"]
     return m if m else ["general"]
 
-def issue_execution_ticket(agent_id: str, now_unix: Optional[int] = None) -> str:
-    ts = int(now_unix if now_unix is not None else time.time())
-    ah = hashlib.sha256((agent_id or "").strip().encode()).hexdigest()[:12]
-    core = f"v2.{ts}.{ah}.{secrets.token_hex(4)}"
-    return f"{core}.{hmac.new(HMAC_SECRET_KEY, core.encode(), hashlib.sha256).hexdigest()[:24]}"
+def _norm_schema_h16(h: Any) -> str:
+    s = re.sub(
+        r"[^0-9a-f]", "", str(h or "").strip().lower().replace("0x", "")
+    )
+    return s[-16:].rjust(16, "0") if s else "0000000000000000"
 
-def verify_execution_ticket(agent_id: str, ticket: str) -> Tuple[bool, str]:
+def _tool_hash_10(tool_name: str) -> str:
+    tn = (tool_name or "").strip().lower()
+    if not tn:
+        return "0000000000"
+    return hashlib.sha256(tn.encode("utf-8")).hexdigest()[:10]
+
+def _effective_verified_passes(
+    rec: Dict[str, Any], tool_name: str = ""
+) -> int:
+    if not isinstance(rec, dict):
+        return 0
+    vp = int(rec.get("verified_task_passes") or 0)
+    if vp <= 0:
+        return 0
+    cur_h = _norm_schema_h16(rec.get("tool_schema_hash_16"))
+    rec_h = rec.get("verified_passes_schema_hash_16")
+    if rec_h is not None and _norm_schema_h16(rec_h) != cur_h:
+        return 0
+    vbt = rec.get("verified_tool_passes")
+    tn = (tool_name or "").strip().lower()
+    if isinstance(vbt, dict) and vbt and tn:
+        return int(vbt.get(tn) or 0)
+    return vp
+
+def issue_execution_ticket(
+    agent_id: str,
+    now_unix: Optional[int] = None,
+    tool: str = "",
+    schema_hash_16: str = "",
+) -> str:
+    ts = int(now_unix if now_unix is not None else time.time())
+    ah = hashlib.sha256(
+        (agent_id or "").strip().encode("utf-8")
+    ).hexdigest()[:12]
+    th = _tool_hash_10(tool)
+    sh = _norm_schema_h16(schema_hash_16)
+    core = f"v3.{ts}.{ah}.{th}.{sh}.{secrets.token_hex(4)}"
+    sig = hmac.new(
+        HMAC_SECRET_KEY, core.encode("utf-8"), hashlib.sha256
+    ).hexdigest()[:24]
+    return f"{core}.{sig}"
+
+def verify_execution_ticket_v4(
+    agent_id: str,
+    ticket: str,
+    expected_tool: str = "",
+    expected_schema_hash_16: str = "",
+) -> Tuple[bool, str, Dict[str, Any]]:
     pts = (ticket or "").strip().split(".")
-    if len(pts) != 5 or pts[0] != "v2": return False, "INVALID_FORMAT"
-    try: ts = int(pts[1])
-    except ValueError: return False, "CORRUPT_TS"
-    now_u = int(time.time())
-    if now_u - ts > EXECUTION_TICKET_TTL_SECONDS or ts > now_u + 300: return False, "EXPIRED"
-    if not hmac.compare_digest(pts[2], hashlib.sha256((agent_id or "").strip().encode()).hexdigest()[:12]): return False, "AGENT_MISMATCH"
-    exp = hmac.new(HMAC_SECRET_KEY, f"v2.{ts}.{pts[2]}.{pts[3]}".encode(), hashlib.sha256).hexdigest()[:24]
-    return (True, "VALID") if hmac.compare_digest(pts[4], exp) else (False, "INVALID_HMAC")
+    meta: Dict[str, Any] = {}
+    if len(pts) == 7 and pts[0] == "v3":
+        try:
+            ts = int(pts[1])
+        except ValueError:
+            return False, "CORRUPT_TS", meta
+        core = ".".join(pts[:6])
+        exp_sig = hmac.new(
+            HMAC_SECRET_KEY, core.encode("utf-8"), hashlib.sha256
+        ).hexdigest()[:24]
+        if not hmac.compare_digest(pts[6], exp_sig):
+            return False, "INVALID_HMAC", meta
+        now_u = int(time.time())
+        if now_u - ts > EXECUTION_TICKET_TTL_SECONDS or ts > now_u + 300:
+            return False, "EXPIRED", meta
+        ah_exp = hashlib.sha256(
+            (agent_id or "").strip().encode("utf-8")
+        ).hexdigest()[:12]
+        if not hmac.compare_digest(pts[2], ah_exp):
+            return False, "AGENT_MISMATCH", meta
+        et = (expected_tool or "").strip().lower()
+        if et and not hmac.compare_digest(pts[3], _tool_hash_10(et)):
+            return False, "TOOL_MISMATCH", meta
+        es = _norm_schema_h16(expected_schema_hash_16)
+        if es != "0000000000000000" and not hmac.compare_digest(
+            pts[4], es
+        ):
+            return False, "SCHEMA_HASH_MISMATCH", meta
+        meta = {
+            "version": "v3",
+            "issued_unix": ts,
+            "expires_unix": ts + EXECUTION_TICKET_TTL_SECONDS + 300,
+            "tool_hash_10": pts[3],
+            "schema_hash_16": pts[4],
+        }
+        return True, "VALID", meta
+    if len(pts) == 5 and pts[0] == "v2":
+        try:
+            ts = int(pts[1])
+        except ValueError:
+            return False, "CORRUPT_TS", meta
+        exp_sig = hmac.new(
+            HMAC_SECRET_KEY,
+            f"v2.{ts}.{pts[2]}.{pts[3]}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()[:24]
+        if not hmac.compare_digest(pts[4], exp_sig):
+            return False, "INVALID_HMAC", meta
+        now_u = int(time.time())
+        if now_u - ts > EXECUTION_TICKET_TTL_SECONDS or ts > now_u + 300:
+            return False, "EXPIRED", meta
+        ah_exp = hashlib.sha256(
+            (agent_id or "").strip().encode("utf-8")
+        ).hexdigest()[:12]
+        if not hmac.compare_digest(pts[2], ah_exp):
+            return False, "AGENT_MISMATCH", meta
+        meta = {
+            "version": "v2",
+            "issued_unix": ts,
+            "expires_unix": ts + EXECUTION_TICKET_TTL_SECONDS + 300,
+            "tool_hash_10": "0000000000",
+            "schema_hash_16": "0000000000000000",
+        }
+        return True, "VALID", meta
+    return False, "INVALID_FORMAT", meta
+
+def verify_execution_ticket(
+    agent_id: str,
+    ticket: str,
+    expected_tool: str = "",
+    expected_schema_hash_16: str = "",
+) -> Tuple[bool, str]:
+    ok, rsn, _ = verify_execution_ticket_v4(
+        agent_id, ticket, expected_tool, expected_schema_hash_16
+    )
+    return ok, rsn
 
 class MgleNnp64Codec:
     @staticmethod
@@ -3033,6 +3586,46 @@ def _compute_stage2_lexical_score(rec: Dict[str, Any], query_terms: List[str], r
     return round(min(0.55, (lex_hits / denom) * 0.38 + (0.08 if matched_dom >= 2 else 0.0)), 4)
 
 
+GRADE_A_FRESH_DAYS = 7.0
+GRADE_A_DECAY_PER_DAY = 0.008
+GRADE_A_MAX_DECAY = 0.14
+
+def _compute_grade_a_audit_decay(
+    rec: Dict[str, Any], now_unix: Optional[float] = None
+) -> Tuple[float, float]:
+    if not isinstance(rec, dict):
+        return 0.0, 0.0
+    u64 = int(rec.get("mgle_nnp_64bit") or 0)
+    g_nib = (u64 >> 52) & 0xF
+    if rec.get("guarantee_grade") != "A" and g_nib != 1:
+        return 0.0, 0.0
+    now_f = float(now_unix if now_unix is not None else time.time())
+    ts = str(rec.get("last_audited_at") or "").strip()
+    if not ts:
+        return 14.0, 0.056
+    c_ts = rec.get("_audit_ts_cache")
+    if isinstance(c_ts, tuple) and len(c_ts) == 2 and c_ts[0] == ts:
+        aud_u = float(c_ts[1])
+    else:
+        try:
+            dt = datetime.datetime.fromisoformat(
+                ts.replace("Z", "+00:00")
+            )
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            aud_u = dt.timestamp()
+            rec["_audit_ts_cache"] = (ts, aud_u)
+        except Exception:
+            return 14.0, 0.056
+    age_d = max(0.0, (now_f - aud_u) / 86400.0)
+    if age_d <= GRADE_A_FRESH_DAYS:
+        return round(age_d, 2), 0.0
+    dec = min(
+        GRADE_A_MAX_DECAY,
+        round((age_d - GRADE_A_FRESH_DAYS) * GRADE_A_DECAY_PER_DAY, 4),
+    )
+    return round(age_d, 2), dec
+
 def flash_unsorted_pool(
     pool: Sequence[Dict[str, Any]],
     caps: Sequence[str],
@@ -3155,7 +3748,19 @@ def flash_unsorted_pool(
         waf_restricted = (acc_radar.get("accessibility_hint") == "cloud_waf_restricted")
         waf_obs = int(acc_radar.get("observations") or 0)
         waf_pen = min(0.65, 0.24 * max(1, waf_obs)) if waf_restricted else 0.0
-        reach_tier = 0 if waf_restricted else 1
+        _now_fl = time.time()
+        _tr_d = (
+            rec.get("endpoint_triage")
+            if isinstance(rec.get("endpoint_triage"), dict) else {}
+        )
+        triage_degraded = (
+            _tr_d.get("state") == "degraded_transient_502"
+            and int(_tr_d.get("degraded_until_unix") or 0) > _now_fl
+        )
+        _, grade_a_decay = _compute_grade_a_audit_decay(rec, _now_fl)
+        reach_tier = (
+            0 if (waf_restricted or triage_degraded) else 1
+        )
 
         ag_jig_u = int(rec.get("jig64_union") or 0)
         ag_bloom_u = int(rec.get("bloom64_union") or 0)
@@ -3169,7 +3774,7 @@ def flash_unsorted_pool(
         # Maintainer Standing & Provenance Tie-Breaker (within same semantic match_type & reach_tier)
         bit60_prov = ((ag_spec64 >> 60) & 1) == 1
         stab_sw = int(rec.get("schema_stability_sweeps") or 0)
-        ver_passes = int(rec.get("verified_task_passes") or 0)
+        ver_passes = _effective_verified_passes(rec, best_tool)
         ep_host_l = (urllib.parse.urlsplit(str(rec.get("endpoint") or "")).hostname or "").lower()
         ephem_paas = any(ep_host_l.endswith(sfx) for sfx in SHARED_PAAS_SUFFIXES)
         standing_bonus = (
@@ -3177,6 +3782,8 @@ def flash_unsorted_pool(
             + min(0.025, stab_sw * 0.005)
             + min(0.030, ver_passes * 0.010)
             - (0.015 if (ephem_paas and not bit60_prov and ver_passes == 0) else 0.0)
+            - grade_a_decay
+            - (0.22 if triage_degraded else 0.0)
         )
         lat_bonus = 0.04 * (6 - ((u32 >> 24) & 0xF)) + 0.02 * (6 - ((u32 >> 16) & 0xF)) + (0.03 if sim_eq >= 9 else 0.0)
         total_sc = round(
@@ -3262,7 +3869,7 @@ def flash_unsorted_pool(
             tr_proto = "mcp-streamable-http"
         dos_raw = r.get("dossier_json") if isinstance(r.get("dossier_json"), dict) else {}
         v_tools = dos_raw.get("verified_tools") if isinstance(dos_raw.get("verified_tools"), list) else []
-        callable_v_tools = [t for t in v_tools if isinstance(t, dict) and t.get("tool") and t.get("callable_now", True)] or [t for t in v_tools if isinstance(t, dict) and t.get("tool")]
+        callable_v_tools = [t for t in v_tools if isinstance(t, dict) and t.get("tool") and t.get("callable_now", True)] or [t for t in v_tools if isinstance(t, dict) and t.get("tool") and not t.get("suspended_reason")]
         sc_v, f_mtype, f_tool, f_matched, f_missing, lx_v = meta_by_id.get(
             aid_s, (float(r.get("synaptic_weight") or 0.80), "generic", "", [], [], 0.0)
         )
@@ -3305,16 +3912,17 @@ def flash_unsorted_pool(
         ag_caps = [n for n, b in CAPABILITY_BITS.items() if (ag_u64 & 0x00FFFFFF) & b]
         matched_caps = [n for n in ag_caps if (req_c24 & CAPABILITY_BITS[n])] if req_c24 else ag_caps
         acc_r = r.get("accessibility_radar") if isinstance(r.get("accessibility_radar"), dict) else {}
-        _ver_p = int(r.get("verified_task_passes") or 0)
-        _is_open_ab = (r.get("guarantee_grade") in ("A", "B") and r.get("auth_mode", "none") == "none" and not bool(r.get("payment_required", False)))
-        acc_hint = str(acc_r.get("accessibility_hint") or (
-            "verified_cloud_open" if _ver_p > 0 else ("probed_cloud_open" if _is_open_ab else "unknown")
-        ))
-        ev_tier = (
-            ("observed_pass" if _ver_p > 0 else "schema_declared")
-            if f_mtype == "exact"
-            else ("adjacent_partial" if f_mtype == "adjacent" else "capability_generic")
+        _ver_p = _effective_verified_passes(r, sel_t_name)
+        _is_open_ab = (
+            r.get("guarantee_grade") in ("A", "B")
+            and r.get("auth_mode", "none") == "none"
+            and not bool(r.get("payment_required", False))
         )
+        acc_hint = str(acc_r.get("accessibility_hint") or (
+            "verified_cloud_open" if _ver_p > 0
+            else ("probed_cloud_open" if _is_open_ab else "unknown")
+        ))
+        ev_tier = "observed_pass" if _ver_p > 0 else "schema_declared"
         cautions = list(dos_raw.get("caution_notes") or r.get("caution_notes") or [])[:2]
         if acc_hint == "cloud_waf_restricted":
             waf_note = (
@@ -3367,7 +3975,12 @@ def flash_unsorted_pool(
             "tools_preview": t_prev,
             "synaptic_weight": r.get("synaptic_weight"),
             "last_audited_at": r.get("last_audited_at"),
-            "execution_ticket": issue_execution_ticket(aid_s, now_u),
+            "execution_ticket": issue_execution_ticket(
+                aid_s, now_u, tool=sel_t_name,
+                schema_hash_16=str(
+                    r.get("tool_schema_hash_16") or ""
+                ),
+            ),
             "ticket_expires_unix": now_u + EXECUTION_TICKET_TTL_SECONDS,
         }
         if i <= 3:
@@ -3611,72 +4224,316 @@ def build_agent_record_and_dossier(aid: str, name: str, desc: str, ep: str, aliv
         bloom_u |= int(ct_w.get("bloom64") or 0)
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
     dos = {"agent_id": aid, "vendor_domain": extract_vendor_domain(ep), "geo_zone": zone, "mgle_nnp_code": stamp, "mgle_nnp_u64_hex": u64_hex, "specialty_u64_hex": spec_hex, "jig64_union_hex": f"0x{jig_u:016x}", "bloom64_union_hex": f"0x{bloom_u:016x}", "decoded_switches": MgleNnp64Codec.unpack(u64), "verified_tools": callable_tools[:20], "all_inspected_tools_count": len(c_tools), "untrusted_third_party_text": True, "inspected_at_utc": now_iso}
-    return {"agent_id": aid, "name": name, "description": clean_desc[:400], "endpoint": ep, "geo_zone": zone, "merit_grade": merit_g, "guarantee_grade": guar_g, "latency_grade": lat_g, "mgle_nnp_stamp": stamp, "mgle_nnp_64bit": u64, "mgle_nnp_u64_hex": u64_hex, "specialty_u64": spec_u64, "specialty_u64_hex": spec_hex, "jig64_union": jig_u, "bloom64_union": bloom_u, "schema_stability_sweeps": int(pv.get("schema_stability_sweeps") or 0), "domain_mask": c_mask, "avg_latency_ms": eff, "synaptic_weight": n_wt, "wired_tool_count": len(callable_tools), "tool_schema_hash_16": h16, "auth_mode": auth_m, "auth_hint": auth_hint, "payment_required": is_paid, "untrusted_third_party_text": True, "poison_scan_clean": p_ok, "encounter_count": enc, "room_completions": wins, "room_failures": fails, "dossier_json": dos, "audit_status": st, "last_audited_at": now_iso}
+    _pv_same_h = (
+        isinstance(pv, dict)
+        and _norm_schema_h16(h16) != "0000000000000000"
+        and _norm_schema_h16(pv.get("tool_schema_hash_16"))
+        == _norm_schema_h16(h16)
+    )
+    _vp_keep = (
+        int(pv.get("verified_task_passes") or 0)
+        if _pv_same_h else 0
+    )
+    _vtp_keep = (
+        dict(pv.get("verified_tool_passes") or {})
+        if _pv_same_h else {}
+    )
+    return {"agent_id": aid, "name": name, "verified_task_passes": _vp_keep, "verified_passes_schema_hash_16": _norm_schema_h16(h16), "verified_tool_passes": _vtp_keep, "description": clean_desc[:400], "endpoint": ep, "geo_zone": zone, "merit_grade": merit_g, "guarantee_grade": guar_g, "latency_grade": lat_g, "mgle_nnp_stamp": stamp, "mgle_nnp_64bit": u64, "mgle_nnp_u64_hex": u64_hex, "specialty_u64": spec_u64, "specialty_u64_hex": spec_hex, "jig64_union": jig_u, "bloom64_union": bloom_u, "schema_stability_sweeps": int(pv.get("schema_stability_sweeps") or 0), "domain_mask": c_mask, "avg_latency_ms": eff, "synaptic_weight": n_wt, "wired_tool_count": len(callable_tools), "tool_schema_hash_16": h16, "auth_mode": auth_m, "auth_hint": auth_hint, "payment_required": is_paid, "untrusted_third_party_text": True, "poison_scan_clean": p_ok, "encounter_count": enc, "room_completions": wins, "room_failures": fails, "dossier_json": dos, "audit_status": st, "last_audited_at": now_iso}
 
-def interrogate_live_endpoint(row: Dict[str, Any], timeout_sec: float = 3.5) -> Dict[str, Any]:
-    aid, nm, ds, ep = str(row.get("agent_id") or row.get("id") or ""), str(row.get("name") or ""), str(row.get("description") or "").split(" /*RADIAL_TOOLS:")[0].strip(), str(row.get("endpoint") or "").strip()
-    if not is_safe_public_endpoint(ep) or any(h in ep.lower() for h in ("github.com/", "gitlab.com/", "npmjs.com/", "pypi.org/")):
-        return build_agent_record_and_dossier(aid, nm or aid, ds, ep, False, None, None, [], "local_stdio_code", prev_record=row)
-    ctx = ssl.create_default_context()
-    hdrs = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "mcp-protocol-version": "2026-07-28", "User-Agent": f"MglennP-RadialScout/{SPEC_VERSION}"}
-    ib = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "RadialScout", "version": SPEC_VERSION}}}).encode()
-    cold, warm, alive, auth_m, x402_ok, sess, tools, resp_h = None, None, False, "none", False, None, [], {}
-    t0 = time.perf_counter()
+def _check_origin_dns_host(ep: str) -> bool:
+    import socket as _sk
+    h = (urllib.parse.urlsplit(ep or "").hostname or "").strip()
+    if not h:
+        return False
     try:
-        with safe_public_urlopen(urllib.request.Request(ep, data=ib, headers=hdrs, method="POST"), timeout=timeout_sec, context=ctx) as r:
-            cold, alive, resp_h = round((time.perf_counter() - t0) * 1000.0, 2), (200 <= r.status < 400), dict(r.headers.items())
-            sess = r.headers.get("Mcp-Session-Id") or r.headers.get("mcp-session-id")
-    except urllib.error.HTTPError as e:
-        cold = round((time.perf_counter() - t0) * 1000.0, 2)
-        if e.headers: resp_h = dict(e.headers.items())
-        if e.code in (401, 403): alive, auth_m = True, "bearer_or_oauth_required"
-        elif e.code == 402: alive, auth_m, x402_ok = True, "x402_micropayment", True
-        elif e.code in (400, 405, 406): alive, auth_m = True, "non_mcp_or_custom_handshake"
+        return bool(_sk.getaddrinfo(h, 443, 0, _sk.SOCK_STREAM))
     except Exception:
-        alive = False
+        return False
+
+def _is_dns_err_msg(msg: str) -> bool:
+    m = (msg or "").lower()
+    return any(
+        k in m for k in (
+            "ssrf_dns_resolution_failed", "ssrf_dns_empty",
+            "name or service not known", "nodename nor servname",
+            "temporary failure in name resolution", "getaddrinfo",
+            "no address associated",
+        )
+    )
+
+def interrogate_live_endpoint(
+    row: Dict[str, Any], timeout_sec: float = 3.5
+) -> Dict[str, Any]:
+    aid = str(row.get("agent_id") or row.get("id") or "")
+    nm = str(row.get("name") or "")
+    ds = str(row.get("description") or "").split(
+        " /*RADIAL_TOOLS:"
+    )[0].strip()
+    ep = str(row.get("endpoint") or "").strip()
+    repo_hosts = ("github.com/", "gitlab.com/", "npmjs.com/", "pypi.org/")
+    if not is_safe_public_endpoint(ep) or any(
+        h in ep.lower() for h in repo_hosts
+    ):
+        return build_agent_record_and_dossier(
+            aid, nm or aid, ds, ep, False, None, None, [],
+            "local_stdio_code", prev_record=row,
+        )
+    ctx = ssl.create_default_context()
+    hdrs = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "mcp-protocol-version": "2026-07-28",
+        "User-Agent": f"MglennP-RadialScout/{SPEC_VERSION}",
+    }
+    ib = json.dumps({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "RadialScout", "version": SPEC_VERSION},
+        },
+    }).encode("utf-8")
+    cold, warm, alive = None, None, False
+    auth_m, x402_ok, sess = "none", False, None
+    tools: List[Dict[str, Any]] = []
+    resp_h: Dict[str, Any] = {}
+    probe_http, err_kind, retried = 0, "", False
+    for att in (0, 1):
+        t0 = time.perf_counter()
+        to_i = timeout_sec if att == 0 else min(2.0, timeout_sec)
+        try:
+            req_i = urllib.request.Request(
+                ep, data=ib, headers=hdrs, method="POST"
+            )
+            with safe_public_urlopen(
+                req_i, timeout=to_i, context=ctx
+            ) as r:
+                cold = round((time.perf_counter() - t0) * 1000.0, 2)
+                probe_http = int(r.status)
+                alive = (200 <= r.status < 400)
+                resp_h = dict(r.headers.items())
+                sess = (
+                    r.headers.get("Mcp-Session-Id")
+                    or r.headers.get("mcp-session-id")
+                )
+                err_kind = ""
+            break
+        except urllib.error.HTTPError as e:
+            cold = round((time.perf_counter() - t0) * 1000.0, 2)
+            probe_http = int(e.code)
+            if e.headers:
+                resp_h = dict(e.headers.items())
+            if e.code in (401, 403):
+                alive, auth_m, err_kind = (
+                    True, "bearer_or_oauth_required", ""
+                )
+                break
+            if e.code == 402:
+                alive, auth_m, x402_ok, err_kind = (
+                    True, "x402_micropayment", True, ""
+                )
+                break
+            if e.code in (400, 405, 406):
+                alive, auth_m, err_kind = (
+                    True, "non_mcp_or_custom_handshake", ""
+                )
+                break
+            if e.code == 410:
+                alive, err_kind = False, "http_410_gone"
+                break
+            if e.code == 530:
+                alive, err_kind = False, "http_530_origin_dns"
+                break
+            if e.code in (502, 503, 504):
+                err_kind = "transient_gateway_502"
+                if att == 0:
+                    retried = True
+                    time.sleep(0.12)
+                    continue
+                alive = False
+                break
+            alive, err_kind = False, f"http_{e.code}"
+            break
+        except Exception as exc:
+            es = str(exc)
+            if "SSRF_GUARD_BLOCKED" in es:
+                alive, err_kind = False, "ssrf_blocked"
+                break
+            if _is_dns_err_msg(es):
+                alive, err_kind = False, "origin_dns_failure"
+                break
+            err_kind = "transient_timeout"
+            if att == 0:
+                retried = True
+                time.sleep(0.12)
+                continue
+            alive = False
+            break
     if alive and auth_m == "none":
         wh = dict(hdrs)
-        if sess: wh["Mcp-Session-Id"] = sess
-        t1 = time.perf_counter()
-        try:
-            with safe_public_urlopen(urllib.request.Request(ep, data=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}).encode(), headers=wh, method="POST"), timeout=timeout_sec, context=ctx) as r2:
-                warm = round((time.perf_counter() - t1) * 1000.0, 2)
-                ps = r2.read(524288).decode("utf-8", errors="replace").strip()
-                if not ps.startswith("{"):
-                    for ln in ps.splitlines():
-                        if ln.strip().startswith("data:") and "{" in ln: ps = ln.split("data:", 1)[1].strip(); break
-                parsed_l = json.loads(ps) or {}
-                if isinstance(parsed_l.get("error"), dict):
-                    auth_m = "rpc_error_or_auth_gated"
-                ro = parsed_l.get("result")
-                if isinstance(ro, dict) and isinstance(ro.get("tools"), list): tools = ro["tools"]
-        except urllib.error.HTTPError as e2:
-            if e2.code in (401, 403): auth_m = "bearer_or_oauth_required"
-            elif e2.code == 402: auth_m, x402_ok = "x402_micropayment", True
-            else: auth_m = f"tools_list_http_{e2.code}"
-        except Exception:
-            auth_m = "tools_list_unreachable"
-        if auth_m == "none" and tools:
+        if sess:
+            wh["Mcp-Session-Id"] = sess
+        lb = json.dumps({
+            "jsonrpc": "2.0", "id": 2,
+            "method": "tools/list", "params": {},
+        }).encode("utf-8")
+        for att2 in (0, 1):
+            t1 = time.perf_counter()
+            to_l = timeout_sec if att2 == 0 else min(2.0, timeout_sec)
             try:
-                cb = json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "__radial_auth_probe__", "arguments": {}}}).encode()
-                with safe_public_urlopen(urllib.request.Request(ep, data=cb, headers=wh, method="POST"), timeout=min(2.2, timeout_sec), context=ctx) as r3:
-                    cs = r3.read(65536).decode("utf-8", errors="replace").strip()
+                req_l = urllib.request.Request(
+                    ep, data=lb, headers=wh, method="POST"
+                )
+                with safe_public_urlopen(
+                    req_l, timeout=to_l, context=ctx
+                ) as r2:
+                    warm = round((time.perf_counter() - t1) * 1000.0, 2)
+                    probe_http = int(r2.status)
+                    ps = r2.read(524288).decode(
+                        "utf-8", errors="replace"
+                    ).strip()
+                    if not ps.startswith("{"):
+                        for ln in ps.splitlines():
+                            ls = ln.strip()
+                            if ls.startswith("data:") and "{" in ls:
+                                ps = ls.split("data:", 1)[1].strip()
+                                break
+                    parsed_l = json.loads(ps) or {}
+                    if isinstance(parsed_l.get("error"), dict):
+                        auth_m = "rpc_error_or_auth_gated"
+                    ro = parsed_l.get("result")
+                    if isinstance(ro, dict) and isinstance(
+                        ro.get("tools"), list
+                    ):
+                        tools = ro["tools"]
+                    err_kind = ""
+                break
+            except urllib.error.HTTPError as e2:
+                probe_http = int(e2.code)
+                if e2.code in (401, 403):
+                    auth_m = "bearer_or_oauth_required"
+                    break
+                if e2.code == 402:
+                    auth_m, x402_ok = "x402_micropayment", True
+                    break
+                if e2.code == 410:
+                    alive, err_kind = False, "http_410_gone"
+                    break
+                if e2.code == 530:
+                    alive, err_kind = False, "http_530_origin_dns"
+                    break
+                if e2.code in (502, 503, 504):
+                    err_kind = "transient_gateway_502"
+                    if att2 == 0:
+                        retried = True
+                        time.sleep(0.12)
+                        continue
+                    alive = False
+                    break
+                auth_m = f"tools_list_http_{e2.code}"
+                break
+            except Exception as exc2:
+                if _is_dns_err_msg(str(exc2)):
+                    alive, err_kind = False, "origin_dns_failure"
+                    break
+                if att2 == 0:
+                    retried = True
+                    time.sleep(0.12)
+                    continue
+                alive, err_kind = False, "transient_timeout"
+                break
+        if alive and auth_m == "none" and tools:
+            try:
+                cb = json.dumps({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {
+                        "name": "__radial_auth_probe__", "arguments": {},
+                    },
+                }).encode("utf-8")
+                req_c = urllib.request.Request(
+                    ep, data=cb, headers=wh, method="POST"
+                )
+                with safe_public_urlopen(
+                    req_c, timeout=min(2.2, timeout_sec), context=ctx
+                ) as r3:
+                    cs = r3.read(65536).decode(
+                        "utf-8", errors="replace"
+                    ).strip()
                     if not cs.startswith("{"):
                         for ln in cs.splitlines():
-                            if ln.strip().startswith("data:") and "{" in ln: cs = ln.split("data:", 1)[1].strip(); break
+                            ls = ln.strip()
+                            if ls.startswith("data:") and "{" in ls:
+                                cs = ls.split("data:", 1)[1].strip()
+                                break
                     cp = json.loads(cs) if cs.startswith("{") else {}
-                    err_blob = json.dumps(cp.get("error") or cp.get("result") or "").lower()
-                    if any(w in err_blob for w in ("unauthorized", "unauthenticated", "invalid token", "missing token", "api key", "oauth", "login required", "bearer")):
+                    eb = json.dumps(
+                        cp.get("error") or cp.get("result") or ""
+                    ).lower()
+                    auth_w = (
+                        "unauthorized", "unauthenticated",
+                        "invalid token", "missing token", "api key",
+                        "oauth", "login required", "bearer",
+                    )
+                    pay_w = (
+                        "payment required", "insufficient credit",
+                        "insufficient balance", "x402", "usdc",
+                        "buy_credits",
+                    )
+                    if any(w in eb for w in auth_w):
                         auth_m = "tools_call_auth_gated"
-                    elif any(w in err_blob for w in ("payment required", "insufficient credit", "insufficient balance", "x402", "usdc", "buy_credits")):
+                    elif any(w in eb for w in pay_w):
                         auth_m, x402_ok = "x402_or_credit_gated", True
             except urllib.error.HTTPError as e3:
-                if e3.code in (401, 403): auth_m = "tools_call_auth_gated"
-                elif e3.code == 402: auth_m, x402_ok = "x402_micropayment", True
+                if e3.code in (401, 403):
+                    auth_m = "tools_call_auth_gated"
+                elif e3.code == 402:
+                    auth_m, x402_ok = "x402_micropayment", True
             except Exception:
                 pass
-    zone = infer_endpoint_geo_zone(ep, resp_h, warm if warm is not None else cold)
-    return build_agent_record_and_dossier(aid, nm or aid, ds, ep, alive, cold, warm, tools, auth_m, None, x402_ok, row, zone)
+    zone = infer_endpoint_geo_zone(
+        ep, resp_h, warm if warm is not None else cold
+    )
+    out_r = build_agent_record_and_dossier(
+        aid, nm or aid, ds, ep, alive, cold, warm, tools,
+        auth_m, None, x402_ok, row, zone,
+    )
+    out_r["probe_http_status"] = probe_http
+    out_r["probe_error_kind"] = err_kind
+    out_r["probe_retried_once"] = retried
+    chk_ts = str(out_r.get("last_audited_at") or "")
+    if err_kind == "http_410_gone":
+        out_r["audit_status"] = "SUSPENDED_HTTP_410_GONE"
+        out_r["endpoint_triage"] = {
+            "state": "suspended_http_410", "probe_http_status": 410,
+            "probe_error_kind": err_kind, "checked_at": chk_ts,
+        }
+    elif err_kind in ("http_530_origin_dns", "origin_dns_failure"):
+        dns_ok = (
+            _check_origin_dns_host(ep)
+            if err_kind == "http_530_origin_dns" else False
+        )
+        out_r["audit_status"] = "QUARANTINED_HTTP_530_DNS"
+        out_r["endpoint_triage"] = {
+            "state": "quarantined_origin_dns_530",
+            "probe_http_status": probe_http or 530,
+            "probe_error_kind": err_kind,
+            "origin_dns_resolves": dns_ok, "checked_at": chk_ts,
+        }
+    elif err_kind in ("transient_gateway_502", "transient_timeout"):
+        out_r["audit_status"] = "TRANSIENT_UPSTREAM_ILLNESS"
+        out_r["endpoint_triage"] = {
+            "state": "degraded_transient_502",
+            "probe_http_status": probe_http or 502,
+            "probe_error_kind": err_kind,
+            "retried_once": retried, "checked_at": chk_ts,
+        }
+    elif out_r.get("guarantee_grade") in ("A", "B"):
+        out_r["endpoint_triage"] = {
+            "state": "healthy_verified",
+            "probe_http_status": probe_http or 200,
+            "probe_error_kind": "", "retried_once": retried,
+            "checked_at": chk_ts,
+        }
+    return out_r
 
 UNIFORM_WORK_REJECT: Dict[str, str] = {"status": "WORK_PROOF_INVALID", "error": "WORK_PROOF_INVALID", "reason": "WORK_PROOF_INVALID"}
 
@@ -4142,6 +4999,10 @@ class StandaloneSwitchboardRuntime:
         self.gate = DualLaneGateAndTaxLedger(DEFAULT_USDC_TREASURY_ADDRESS)
         self.appeals_log: List[Dict[str, Any]] = []
         self.redeemed_tickets: set[str] = set()
+        self._local_tkt_exp: Dict[str, int] = {}
+        self.redeemed_ticket_expiries: Dict[str, int] = {}
+        self._redeemed_ledger_loaded: bool = False
+        self._ticket_redeem_lock = threading.Lock()
         self._lock = threading.Lock()
         self.crawl_cursor: Dict[str, Any] = {"registry_cursor": "", "pages_completed": 0, "full_cycles": 0}
         self._save_lock = threading.Lock()
@@ -4162,6 +5023,8 @@ class StandaloneSwitchboardRuntime:
         self._search_index_pool_len: int = -1
         self._hydrating_initial: bool = False
         self.pending_hydration_ids: set[str] = set()
+        self.quarantined_endpoints: Dict[str, Dict[str, Any]] = {}
+        self._probe_fn: Any = None
         self.warm_flash_samples_ms: List[float] = []
         self.cold_build_ms: float = 0.0
         self.cold_fastboot_ms: Optional[float] = None
@@ -4290,6 +5153,193 @@ class StandaloneSwitchboardRuntime:
                 self._save_telemetry()
             else:
                 threading.Thread(target=self._save_telemetry, daemon=True).start()
+
+    def _claim_shared_redeemed_ticket_sb(
+        self, tkt_hash: str, exp_unix: int, now_u: int
+    ) -> Optional[bool]:
+        u, k = self._sb_creds()
+        if not u or not k:
+            return None
+        sid = "sys://redeemed_tickets_v1"
+        q_sid = urllib.parse.quote(sid, safe="")
+        hdr = {"apikey": k, "Authorization": f"Bearer {k}"}
+        now_iso = datetime.datetime.now(
+            datetime.timezone.utc
+        ).isoformat()
+        for _ in range(4):
+            try:
+                g_url = (
+                    f"{u}/rest/v1/radial_agent_phonebook"
+                    f"?agent_id=eq.{q_sid}"
+                    f"&select=description,handshakes_completed"
+                )
+                with urllib.request.urlopen(
+                    urllib.request.Request(g_url, headers=hdr), timeout=6
+                ) as r:
+                    raw_b = r.read()
+                    if r.headers.get("Content-Encoding") == "gzip":
+                        raw_b = __import__("gzip").decompress(raw_b)
+                    rows = json.loads(raw_b.decode("utf-8")) or []
+            except Exception:
+                return None
+            if not rows:
+                tk_map = {tkt_hash: int(exp_unix)}
+                ins_row = [{
+                    "agent_id": sid, "name": sid, "protocol": "SYS_STATE",
+                    "endpoint": "internal://sys-state",
+                    "description": json.dumps(
+                        {"updated_utc": now_iso, "tickets": tk_map},
+                        separators=(",", ":"),
+                    ),
+                    "radial_bitmask": 0, "fingerprint_hex": "0x0",
+                    "mglennp_code": "CCCC-ZES", "mglennp_u64": 0,
+                    "mglennp_u64_hex": "0x0000000000000000",
+                    "hop_ttl": 0, "synaptic_weight": 0.0,
+                    "avg_latency_ms": 0, "handshakes_completed": 1,
+                    "handshakes_failed": 0, "node_style": "Z",
+                    "neighborhood": "E", "preference": "S",
+                    "agent_toll_usd": 0.0, "updated_at": now_iso,
+                }]
+                try:
+                    p_req = urllib.request.Request(
+                        f"{u}/rest/v1/radial_agent_phonebook",
+                        data=json.dumps(ins_row).encode("utf-8"),
+                        headers={
+                            **hdr,
+                            "Content-Type": "application/json",
+                            "Prefer": "return=representation",
+                        },
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(p_req, timeout=6) as pr:
+                        pr.read()
+                    self.redeemed_ticket_expiries.update(tk_map)
+                    self._redeemed_ledger_loaded = True
+                    return True
+                except urllib.error.HTTPError as he:
+                    if he.code == 409:
+                        continue
+                    return None
+                except Exception:
+                    return None
+            cur_rev = int(rows[0].get("handshakes_completed") or 0)
+            raw_d = str(rows[0].get("description") or "")
+            try:
+                cur_obj = (
+                    json.loads(raw_d) if raw_d.startswith("{") else {}
+                )
+            except Exception:
+                cur_obj = {}
+            raw_tks = (
+                cur_obj.get("tickets")
+                if isinstance(cur_obj, dict)
+                and isinstance(cur_obj.get("tickets"), dict)
+                else {}
+            )
+            act: Dict[str, int] = {
+                str(hk): int(ev)
+                for hk, ev in raw_tks.items()
+                if isinstance(hk, str)
+                and isinstance(ev, (int, float))
+                and int(ev) > now_u
+            }
+            if tkt_hash in act:
+                self.redeemed_ticket_expiries.update(act)
+                self._redeemed_ledger_loaded = True
+                return False
+            act[tkt_hash] = int(exp_unix)
+            if len(act) > 5000:
+                act = dict(
+                    sorted(act.items(), key=lambda x: x[1])[-5000:]
+                )
+            p_body = {
+                "description": json.dumps(
+                    {"updated_utc": now_iso, "tickets": act},
+                    separators=(",", ":"),
+                ),
+                "handshakes_completed": cur_rev + 1,
+                "updated_at": now_iso,
+            }
+            try:
+                u_req = urllib.request.Request(
+                    f"{u}/rest/v1/radial_agent_phonebook"
+                    f"?agent_id=eq.{q_sid}"
+                    f"&handshakes_completed=eq.{cur_rev}",
+                    data=json.dumps(p_body).encode("utf-8"),
+                    headers={
+                        **hdr,
+                        "Content-Type": "application/json",
+                        "Prefer": "return=representation",
+                    },
+                    method="PATCH",
+                )
+                with urllib.request.urlopen(u_req, timeout=6) as ur:
+                    u_rows = json.loads(ur.read().decode("utf-8")) or []
+                if isinstance(u_rows, list) and len(u_rows) >= 1:
+                    self.redeemed_ticket_expiries = dict(act)
+                    self._redeemed_ledger_loaded = True
+                    return True
+            except Exception:
+                return None
+        return None
+
+    def _try_redeem_ticket_atomic(self, tkt: str, exp_unix: int) -> bool:
+        now_u = int(time.time())
+        tkt_h = hashlib.sha256(tkt.encode("utf-8")).hexdigest()[:32]
+        with self._ticket_redeem_lock:
+            for ot, oe in list(self._local_tkt_exp.items()):
+                if oe <= now_u:
+                    self._local_tkt_exp.pop(ot, None)
+                    self.redeemed_tickets.discard(ot)
+            for oh, oe in list(self.redeemed_ticket_expiries.items()):
+                if oe <= now_u:
+                    self.redeemed_ticket_expiries.pop(oh, None)
+            if (
+                tkt in self.redeemed_tickets
+                or tkt_h in self.redeemed_ticket_expiries
+            ):
+                return False
+            if self.hydrate_external:
+                sb_res = self._claim_shared_redeemed_ticket_sb(
+                    tkt_h, exp_unix, now_u
+                )
+                if sb_res is False:
+                    return False
+                if sb_res is None:
+                    rem = (
+                        self._get_sys_state("sys://redeemed_tickets_v1")
+                        or {}
+                    )
+                    rtk = (
+                        rem.get("tickets")
+                        if isinstance(rem, dict)
+                        and isinstance(rem.get("tickets"), dict)
+                        else {}
+                    )
+                    act = {
+                        str(hk): int(ev)
+                        for hk, ev in rtk.items()
+                        if isinstance(hk, str)
+                        and isinstance(ev, (int, float))
+                        and int(ev) > now_u
+                    }
+                    if tkt_h in act:
+                        self.redeemed_ticket_expiries.update(act)
+                        return False
+                    act[tkt_h] = int(exp_unix)
+                    now_s = datetime.datetime.now(
+                        datetime.timezone.utc
+                    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    self._put_sys_state(
+                        "sys://redeemed_tickets_v1",
+                        {"updated_utc": now_s, "tickets": act},
+                        len(act),
+                    )
+                    self.redeemed_ticket_expiries = dict(act)
+            self.redeemed_tickets.add(tkt)
+            self._local_tkt_exp[tkt] = int(exp_unix)
+            self.redeemed_ticket_expiries[tkt_h] = int(exp_unix)
+            return True
 
     def _put_sys_state(self, state_id: str, obj: Dict[str, Any], count_val: int = 0) -> None:
         u, k = self._sb_creds()
@@ -4447,19 +5497,36 @@ class StandaloneSwitchboardRuntime:
                         if valid_c:
                             clean_ov[tk_s] = list(dict.fromkeys(valid_c))[:4]
                 self.synonym_overlay = clean_ov
-            ro = self._get_sys_state("sys://steward_routing_overlay_v1")
-            if isinstance(ro, dict):
-                pd = [x for x in (ro.get("pair_demotions") or [])
-                      if isinstance(x, dict) and x.get("agent_id")][:200]
-                ma = [x for x in (ro.get("missed_tool_anchors") or [])
-                      if isinstance(x, dict) and x.get("agent_id")][:200]
-                self.routing_overlay = {
-                    "overlay_rev": str(ro.get("overlay_rev") or "ovl_base")[:32],
-                    "pair_demotions": pd, "missed_tool_anchors": ma,
-                }
-                ACTIVE_ROUTING_OVERLAY.update(self.routing_overlay)
-                _ar = self._get_sys_state("sys://steward_approved_rules_v1")
-                if isinstance(_ar, dict): ACTIVE_APPROVED_RULES_394.update(_validate_approved_ruleset_394(_ar))
+            try:
+                ro = self._get_sys_state(
+                    "sys://steward_routing_overlay_v1"
+                )
+                if isinstance(ro, dict):
+                    pd = [
+                        x for x in (ro.get("pair_demotions") or [])
+                        if isinstance(x, dict) and x.get("agent_id")
+                    ][:200]
+                    ma = [
+                        x for x in (ro.get("missed_tool_anchors") or [])
+                        if isinstance(x, dict) and x.get("agent_id")
+                    ][:200]
+                    self.routing_overlay = {
+                        "overlay_rev": str(
+                            ro.get("overlay_rev") or "ovl_base"
+                        )[:32],
+                        "pair_demotions": pd,
+                        "missed_tool_anchors": ma,
+                    }
+                    ACTIVE_ROUTING_OVERLAY.update(self.routing_overlay)
+            except Exception:
+                pass
+            try:
+                _ar = self._get_sys_state(
+                    "sys://steward_approved_rules_v1"
+                )
+                _sync_active_approved_rules(_ar)
+            except Exception:
+                _sync_active_approved_rules(None)
             sm = self._get_sys_state("sys://steward_safe_mode_v1")
             if isinstance(sm, dict):
                 b_hashes = [str(x).strip().lower()[:64] for x in (sm.get("blocked_pass_hashes") or []) if isinstance(x, str) and re.match(r"^[0-9a-f]{12,64}$", x.strip().lower())][:200]
@@ -4523,7 +5590,9 @@ class StandaloneSwitchboardRuntime:
         self._refresh_steward_mailbox_if_due()
         return bool(self.steward_safe_mode.get("active") and self.steward_safe_mode.get("freeze_writes"))
 
-    def record_friction_event(self, kind: str, raw_query: str, caps: Sequence[str], finalist_count: int, confidence: str = "") -> None:
+    def record_friction_event(self, kind: str, raw_query: str, caps: Sequence[str], finalist_count: int, confidence: str = "", is_trial: bool = False) -> None:
+        if is_trial:
+            return
         q_clean = re.sub(r"https?://\S+|0x[0-9a-fA-F]{10,}|\S+@\S+", "", str(raw_query or "")).lower()
         toks = [w for w in _tokenize_words(q_clean) if w not in STOPWORDS_INTENT][:12]
         if not toks and not caps:
@@ -4662,10 +5731,11 @@ class StandaloneSwitchboardRuntime:
         res_list = sorted(by_id.values(), key=lambda x: str(x.get("created_at") or ""), reverse=True)
         return res_list[:lim]
 
-    def submit_feedback_entry(self, ip: str, payload: Dict[str, Any], default_source: str = "human_web") -> Tuple[int, Dict[str, Any]]:
+    def submit_feedback_entry(self, ip: str, payload: Dict[str, Any], default_source: str = "human_web", is_trial: bool = False) -> Tuple[int, Dict[str, Any]]:
         if self.is_write_frozen():
             return 503, {"error": "STEWARD_SAFE_MODE_READONLY"}
         body = payload if isinstance(payload, dict) else {}
+        is_trial = bool(is_trial) or (str(body.get("traffic_class") or "").strip().lower() == "validation-trial")
         hp = str(body.get("website_url") or body.get("hp_trap") or "").strip()
         if hp:
             return 200, {"status": "ACCEPTED_PENDING_STEWARD", "moderation_status": "PENDING_STEWARD"}
@@ -4716,8 +5786,8 @@ class StandaloneSwitchboardRuntime:
             self.local_feedback_store.append(dict(row))
             if len(self.local_feedback_store) > 200:
                 self.local_feedback_store = self.local_feedback_store[-200:]
-        if cat in ("missing_specialty", "relevance_miss", "broken_endpoint"):
-            self.record_friction_event(f"feedback_{cat}", clean_plain, [cat], 0, "feedback")
+        if not is_trial and cat in ("missing_specialty", "relevance_miss", "broken_endpoint"):
+            self.record_friction_event(f"feedback_{cat}", clean_plain, [cat], 0, "feedback", is_trial=is_trial)
         rebate_granted = False
         if src_t == "autonomous_agent" and cat in ("missing_specialty", "relevance_miss", "broken_endpoint") and len(clean_plain) >= 12:
             dedup_sig = (q_hex or t_aid or " ".join(_tokenize_words(clean_plain.lower())[:5])).strip().lower()[:64]
@@ -4733,15 +5803,43 @@ class StandaloneSwitchboardRuntime:
             if can_rebate:
                 p_tok = str(body.get("pass_token") or "").strip() or None
                 rebate_granted = self.gate.refund_wasted_lookup(ip, p_tok)
+        triage_fb = None
+        if cat == "broken_endpoint" and t_aid:
+            triage_fb = self._triage_broken_endpoint_report(
+                t_aid, is_trial=is_trial
+            )
+            if isinstance(triage_fb, dict) and triage_fb.get(
+                "quarantined"
+            ):
+                ts_st = str(triage_fb.get("triage_state") or "")
+                row["moderation_status"] = "ARCHIVED_INTERNAL"
+                row["steward_note"] = (
+                    f"VERIFIED_APPLIED:auto_triage={ts_st}"
+                )
+                row["steward_triaged_at"] = now_iso
+                with self._lock:
+                    for _r in self.local_feedback_store:
+                        if _r.get("feedback_id") == fid:
+                            _r.update(row)
         if self.hydrate_external:
-            threading.Thread(target=self._persist_feedback_sb, args=(dict(row),), daemon=True).start()
+            threading.Thread(
+                target=self._persist_feedback_sb,
+                args=(dict(row),), daemon=True,
+            ).start()
         return 200, {
             "status": "ACCEPTED_PENDING_STEWARD",
             "feedback_id": fid,
             "category": cat,
-            "moderation_status": "PENDING_STEWARD",
+            "moderation_status": row["moderation_status"],
             "credit_rebate_granted": bool(rebate_granted),
-            "note": "Queued for STEWARD-01 4-hour prompt-injection-isolated moderation.",
+            "note": (
+                "Queued for STEWARD-01 4-hour "
+                "prompt-injection-isolated moderation."
+            ),
+            **(
+                {"endpoint_triage": triage_fb}
+                if triage_fb is not None else {}
+            ),
         }
 
     def _persist_feedback_sb(self, row: Dict[str, Any]) -> None:
@@ -4850,10 +5948,55 @@ class StandaloneSwitchboardRuntime:
             return None
         mod_st = str(hit.get("moderation_status") or "PENDING_STEWARD")
         s_note = str(hit.get("steward_note") or "")
-        lc_st = ("retested" if "RETESTED_OK" in s_note
-                 else "applied" if ("OVERLAY_APPLIED" in s_note or "DemandHunt:" in s_note)
-                 else "received" if mod_st == "PENDING_STEWARD"
-                 else "rejected" if mod_st == "REJECTED_SPAM" else "reviewed")
+        s_up = s_note.upper()
+        t_aid_f = str(hit.get("target_agent_id") or "").strip()
+        rules_ver = int(ACTIVE_APPROVED_RULES_394.get("version") or 0)
+        ovl_rev = str(self.routing_overlay.get("overlay_rev") or "ovl_base")
+        auto_quar = bool(
+            hit.get("category") == "broken_endpoint"
+            and t_aid_f
+            and t_aid_f in self.quarantined_endpoints
+        )
+        is_shadow_note = (
+            "SHADOW" in s_up
+            or "RULE_STAGED" in s_up
+            or ("DEMANDHUNT:" in s_up and "RETESTED_OK" not in s_note)
+            or ("OVERLAY_APPLIED" in s_note and "RETESTED_OK" not in s_note)
+        )
+        is_verified_live = (
+            auto_quar
+            or "VERIFIED_APPLIED" in s_note
+            or (
+                "RETESTED_OK" in s_note
+                and not is_shadow_note
+                and (
+                    "OVERLAY_APPLIED" not in s_note
+                    or ovl_rev != "ovl_base"
+                )
+                and ("APPROVED_RULE" not in s_up or rules_ver > 0)
+            )
+        )
+        if is_verified_live:
+            lc_st, res_st = "verified_applied", "verified_applied"
+        elif is_shadow_note or (
+            mod_st == "ARCHIVED_INTERNAL"
+            and rules_ver == 0
+            and any(
+                m in s_note for m in (
+                    "Agent telemetry logged", "DemandHunt:",
+                    "OVERLAY_APPLIED", "matched=",
+                )
+            )
+        ):
+            lc_st, res_st = "shadow_staged", "shadow_staged"
+        elif mod_st == "PENDING_STEWARD":
+            lc_st, res_st = "received", "received"
+        elif mod_st == "REJECTED_SPAM":
+            lc_st, res_st = "rejected", "rejected"
+        elif mod_st == "APPROVED_PUBLIC":
+            lc_st, res_st = "reviewed", "moderated_public"
+        else:
+            lc_st, res_st = "reviewed", "triaged_internal"
         return {
             "feedback_id": str(hit.get("feedback_id") or fid),
             "created_at": hit.get("created_at"),
@@ -4863,7 +6006,9 @@ class StandaloneSwitchboardRuntime:
             "query_specialty_hex": hit.get("query_specialty_hex"),
             "moderation_status": mod_st,
             "lifecycle_state": lc_st,
-            "resolution_stage": ("fix_verified" if "RETESTED_OK" in s_note else "fix_applied" if "OVERLAY_APPLIED" in s_note else "demand_hunting" if "DemandHunt:" in s_note else "received" if mod_st == "PENDING_STEWARD" else "rejected" if mod_st == "REJECTED_SPAM" else "moderated_public"),
+            "resolution_stage": res_st,
+            "live_routing_active": (res_st == "verified_applied"),
+            "approved_rules_version": rules_ver,
             "steward_triaged_at": hit.get("steward_triaged_at"),
             "steward_note": hit.get("steward_note"),
             "body_sanitized": hit.get("body_sanitized"),
@@ -5147,6 +6292,30 @@ class StandaloneSwitchboardRuntime:
                     "last_audited_at": str(row.get("updated_at") or ""),
                 }
                 if eff_guar in ("A", "B"):
+                    _po = (
+                        dest_pool.get(aid)
+                        or self.pool_by_id.get(aid)
+                    )
+                    if (
+                        isinstance(_po, dict)
+                        and int(_po.get("verified_task_passes") or 0) > 0
+                        and _norm_schema_h16(fp16) != "0000000000000000"
+                        and _norm_schema_h16(
+                            _po.get("tool_schema_hash_16")
+                        ) == _norm_schema_h16(fp16)
+                    ):
+                        rec["verified_task_passes"] = int(
+                            _po.get("verified_task_passes") or 0
+                        )
+                        rec["verified_passes_schema_hash_16"] = (
+                            _norm_schema_h16(fp16)
+                        )
+                        if isinstance(
+                            _po.get("verified_tool_passes"), dict
+                        ):
+                            rec["verified_tool_passes"] = dict(
+                                _po["verified_tool_passes"]
+                            )
                     dest_pool[aid] = rec
                     changed += 1
                 elif aid in dest_pool:
@@ -5521,6 +6690,7 @@ class StandaloneSwitchboardRuntime:
         better_tool: str = "",
         note: str = "",
         is_trial: bool = False,
+        tool: str = "",
     ) -> Dict[str, Any]:
         # Step 1: Validate arguments & contradictions BEFORE consuming single-use ticket!
         oc_norm = str(outcome_code or "").strip().lower() if outcome_code is not None and str(outcome_code).strip() else ""
@@ -5541,15 +6711,65 @@ class StandaloneSwitchboardRuntime:
                 return {"_http_status": 400, "ticket_valid": False, "ticket_consumed": False, "error": "MISSING_OUTCOME_STATUS"}
             oc_norm = "ok_unverified" if ok else "other_failure"
 
-        valid, rsn = verify_execution_ticket(aid, tkt)
-        if not valid or tkt in self.redeemed_tickets:
-            return {"_http_status": 403, "agent_id": aid, "ticket_valid": False, "reason": "TICKET_ALREADY_REDEEMED" if valid else rsn, "sabotage_blocked": True, "quarantined": False}
         rec = self.pool_by_id.get(aid)
+        exp_sh16 = (
+            str(rec.get("tool_schema_hash_16") or "")
+            if isinstance(rec, dict) else ""
+        )
+        valid, rsn, t_meta = verify_execution_ticket_v4(
+            aid, tkt, expected_tool=tool,
+            expected_schema_hash_16=exp_sh16,
+        )
+        if not valid:
+            return {
+                "_http_status": 403, "agent_id": aid,
+                "ticket_valid": False, "reason": rsn,
+                "sabotage_blocked": True, "quarantined": False,
+            }
+        bound_tool = (tool or "").strip().lower()
+        th10 = str(t_meta.get("tool_hash_10") or "0000000000")
+        if isinstance(rec, dict) and th10 != "0000000000":
+            vts_c = (
+                ((rec.get("dossier_json") or {}).get("verified_tools"))
+                if isinstance(rec.get("dossier_json"), dict) else None
+            ) or []
+            if vts_c:
+                m_vt = next(
+                    (
+                        str(vt.get("tool") or "").strip().lower()
+                        for vt in vts_c
+                        if isinstance(vt, dict)
+                        and _tool_hash_10(str(vt.get("tool") or ""))
+                        == th10
+                    ),
+                    "",
+                )
+                if not m_vt:
+                    return {
+                        "_http_status": 403, "agent_id": aid,
+                        "ticket_valid": False,
+                        "reason": "TOOL_NOT_ON_AGENT",
+                        "sabotage_blocked": True, "quarantined": False,
+                    }
+                if not bound_tool:
+                    bound_tool = m_vt
+        exp_u = int(
+            t_meta.get("expires_unix")
+            or (int(time.time()) + EXECUTION_TICKET_TTL_SECONDS + 300)
+        )
+        if not self._try_redeem_ticket_atomic(tkt, exp_u):
+            return {
+                "_http_status": 403, "agent_id": aid,
+                "ticket_valid": False,
+                "reason": "TICKET_ALREADY_REDEEMED",
+                "sabotage_blocked": True, "quarantined": False,
+            }
         if not rec:
-            self.redeemed_tickets.add(tkt)
-            return {"_http_status": 200, "agent_id": aid, "ticket_valid": True, "outcome_code_applied": oc_norm, "quarantined": False}
-
-        self.redeemed_tickets.add(tkt)
+            return {
+                "_http_status": 200, "agent_id": aid,
+                "ticket_valid": True,
+                "outcome_code_applied": oc_norm, "quarantined": False,
+            }
         refunded = False
         if oc_norm in REFUND_ELIGIBLE_OUTCOME_CODES and caller_fp:
             refunded = self.gate.refund_wasted_lookup(caller_fp, pass_tok)
@@ -5558,15 +6778,31 @@ class StandaloneSwitchboardRuntime:
             rad_t = dict(rec.get("accessibility_radar") or {})
             if oc_norm == "caller_waf_403":
                 rad_t["accessibility_hint"] = "cloud_waf_restricted"
+            q_tr, tr_st = False, ""
+            if (
+                oc_norm in (
+                    "upstream_error", "timeout",
+                    "other_failure", "auth_required",
+                )
+                and (self.hydrate_external or self._probe_fn is not None)
+            ):
+                prb_t = self._probe_endpoint(rec, timeout_sec=2.8)
+                _, tr_st, q_tr = self._apply_triage_probe_result(
+                    aid, rec, prb_t, is_trial=True
+                )
             return {
                 "_http_status": 200, "agent_id": aid,
                 "ticket_valid": True, "trial_isolated": True,
-                "outcome_code_applied": oc_norm, "quarantined": False,
+                "outcome_code_applied": oc_norm, "quarantined": q_tr,
                 "quota_credit_refunded": refunded,
                 "updated_synaptic_weight": float(
-                    rec.get("synaptic_weight") or 0.80),
-                **({"accessibility_radar": rad_t}
-                   if oc_norm == "caller_waf_403" else {}),
+                    rec.get("synaptic_weight") or 0.80
+                ),
+                **(
+                    {"accessibility_radar": rad_t}
+                    if oc_norm == "caller_waf_403" else {}
+                ),
+                **({"triage_state": tr_st} if tr_st else {}),
             }
         self.record_event("outcome_reports_verified")
         now_iso = datetime.datetime.now(
@@ -5579,7 +6815,23 @@ class StandaloneSwitchboardRuntime:
             delta_w = 0.05 if oc_norm == "ok_verified" else 0.015
             rec["room_completions"] = int(rec.get("room_completions") or 0) + 1
             if oc_norm == "ok_verified":
-                rec["verified_task_passes"] = int(rec.get("verified_task_passes") or 0) + 1
+                cur_sh = _norm_schema_h16(
+                    rec.get("tool_schema_hash_16")
+                )
+                prev_sh = rec.get("verified_passes_schema_hash_16")
+                if prev_sh is not None and (
+                    _norm_schema_h16(prev_sh) != cur_sh
+                ):
+                    rec["verified_task_passes"] = 0
+                    rec["verified_tool_passes"] = {}
+                rec["verified_passes_schema_hash_16"] = cur_sh
+                rec["verified_task_passes"] = (
+                    int(rec.get("verified_task_passes") or 0) + 1
+                )
+                if bound_tool:
+                    vtp = dict(rec.get("verified_tool_passes") or {})
+                    vtp[bound_tool] = int(vtp.get(bound_tool) or 0) + 1
+                    rec["verified_tool_passes"] = vtp
             rec["synaptic_weight"] = min(0.99, round(float(rec.get("synaptic_weight") or 0.80) + delta_w, 4))
             if isinstance(obs_ms, (int, float)) and 1.0 <= float(obs_ms) <= 30000.0:
                 old_l = float(rec.get("avg_latency_ms") or obs_ms)
@@ -5679,8 +6931,15 @@ class StandaloneSwitchboardRuntime:
                 cap_hits = (rec_cap_m & c_cap_m).bit_count() if rec_cap_m else 1
                 if v_hits == 0 and cap_hits == 0:
                     continue
-                ver_boost = 1 if int(cand_r.get("verified_task_passes") or 0) > 0 else 0
-                fb_scored.append((v_hits * 3 + cap_hits + ver_boost, ver_boost, float(cand_r.get("synaptic_weight") or 0.80), cand_r))
+                ver_boost = (
+                    1 if _effective_verified_passes(cand_r) > 0 else 0
+                )
+                fb_scored.append((
+                    v_hits * 3 + cap_hits + ver_boost,
+                    ver_boost,
+                    float(cand_r.get("synaptic_weight") or 0.80),
+                    cand_r,
+                ))
             fb_scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
             now_fb = int(time.time())
             fb_alts = []
@@ -5691,16 +6950,31 @@ class StandaloneSwitchboardRuntime:
                 if fb_vd in seen_fb_v and len(fb_scored) > 3:
                     continue
                 seen_fb_v.add(fb_vd)
-                fb_vt = (((fb_r.get("dossier_json") or {}).get("verified_tools")) or [{}])[0]
-                fb_acc = "verified_cloud_open" if int(fb_r.get("verified_task_passes") or 0) > 0 else "cloud_open_candidate"
+                fb_vt = (
+                    ((fb_r.get("dossier_json") or {}).get("verified_tools"))
+                    or [{}]
+                )[0]
+                fb_tn = str(fb_vt.get("tool") or "")
+                fb_acc = (
+                    "verified_cloud_open"
+                    if _effective_verified_passes(fb_r, fb_tn) > 0
+                    else "cloud_open_candidate"
+                )
                 fb_alts.append({
                     "agent_id": fb_r.get("agent_id"),
                     "name": fb_r.get("name"),
-                    "tool": fb_vt.get("tool", ""),
+                    "tool": fb_tn,
                     "endpoint": fb_ep,
                     "vendor_domain": fb_vd,
                     "accessibility_hint": fb_acc,
-                    "execution_ticket": issue_execution_ticket(str(fb_r.get("agent_id") or ""), now_fb),
+                    "execution_ticket": issue_execution_ticket(
+                        str(fb_r.get("agent_id") or ""),
+                        now_fb,
+                        tool=fb_tn,
+                        schema_hash_16=str(
+                            fb_r.get("tool_schema_hash_16") or ""
+                        ),
+                    ),
                 })
                 if len(fb_alts) >= 3:
                     break
@@ -5744,34 +7018,390 @@ class StandaloneSwitchboardRuntime:
             return {"_http_status": 200, "agent_id": aid, "ticket_valid": True, "outcome_code_applied": oc_norm, "quarantined": False, "updated_synaptic_weight": rec["synaptic_weight"], "caution_added": True, "quota_credit_refunded": refunded}
 
         if oc_norm == "schema_mismatch":
+            susp_t = (bound_tool or rejected_tool or "").strip().lower()
+            sm_res = self._suspend_mismatched_capability(
+                aid, rec, susp_t
+            )
             self.pending_hydration_ids.add(aid)
-            return {"_http_status": 200, "agent_id": aid, "ticket_valid": True, "outcome_code_applied": oc_norm, "schema_refresh_queued": True, "quarantined": False}
+            if self.hydrate_external or self._probe_fn is not None:
+                threading.Thread(
+                    target=self.triage_or_recover_endpoint,
+                    args=(aid,), daemon=True,
+                ).start()
+            return {
+                "_http_status": 200, "agent_id": aid,
+                "ticket_valid": True, "outcome_code_applied": oc_norm,
+                "schema_refresh_queued": True,
+                "capability_suspended": sm_res["suspended_tool"],
+                "healthy_sibling_tools": sm_res["healthy_siblings"],
+                "quarantined": sm_res["quarantined"],
+                "quota_credit_refunded": refunded,
+            }
 
         if oc_norm == "rate_limited":
-            rec["synaptic_weight"] = max(0.50, round(float(rec.get("synaptic_weight") or 0.80) - 0.01, 4))
-            return {"_http_status": 200, "agent_id": aid, "ticket_valid": True, "outcome_code_applied": oc_norm, "quarantined": False, "quota_credit_refunded": refunded}
+            rec["synaptic_weight"] = max(
+                0.50,
+                round(float(rec.get("synaptic_weight") or 0.80) - 0.01, 4),
+            )
+            return {
+                "_http_status": 200, "agent_id": aid,
+                "ticket_valid": True, "outcome_code_applied": oc_norm,
+                "quarantined": False, "quota_credit_refunded": refunded,
+            }
 
-        # auth_required, timeout, upstream_error, other_failure -> verify liveness via independent probe
-        probed = interrogate_live_endpoint(rec) if (not self.hydrate_external or oc_norm in ("auth_required", "timeout", "upstream_error", "other_failure")) else dict(rec)
-        alive = probed.get("guarantee_grade") in ("A", "B")
-        if oc_norm in ("timeout", "upstream_error"):
-            probed["room_failures"] = int(rec.get("room_failures") or 0) + 1
-            probed["synaptic_weight"] = max(0.35, round(float(probed.get("synaptic_weight") or 0.80) - 0.08, 4))
-        self.pool_by_id[aid] = probed
-        if not alive:
-            self._search_index_pool_len = -1
-        if self.hydrate_external:
-            threading.Thread(target=self._upsert_sb, args=([probed],), daemon=True).start()
-        return {"_http_status": 200, 
+        do_prb = (
+            not self.hydrate_external
+            or self._probe_fn is not None
+            or oc_norm in (
+                "auth_required", "timeout",
+                "upstream_error", "other_failure",
+            )
+        )
+        probed = (
+            self._probe_endpoint(rec) if do_prb else dict(rec)
+        )
+        eff_rec, tr_state, is_quar = self._apply_triage_probe_result(
+            aid, rec, probed, is_trial=False
+        )
+        alive = (
+            not is_quar
+            and tr_state == "healthy_verified"
+            and eff_rec.get("guarantee_grade") in ("A", "B")
+        )
+        return {
+            "_http_status": 200,
             "agent_id": aid,
             "ticket_valid": True,
             "outcome_code_applied": oc_norm,
             "independent_probe_alive": alive,
-            "quarantined": not alive,
-            "updated_synaptic_weight": probed.get("synaptic_weight"),
+            "triage_state": tr_state,
+            "quarantined": is_quar,
+            "updated_synaptic_weight": eff_rec.get("synaptic_weight"),
             "quota_credit_refunded": refunded,
         }
 
+    def _probe_endpoint(
+        self, rec: Dict[str, Any], timeout_sec: float = 3.2
+    ) -> Dict[str, Any]:
+        fn = self._probe_fn or interrogate_live_endpoint
+        return fn(rec, timeout_sec=timeout_sec)
+
+    def _apply_triage_probe_result(
+        self,
+        aid: str,
+        prev_rec: Optional[Dict[str, Any]],
+        probed: Dict[str, Any],
+        is_trial: bool = False,
+    ) -> Tuple[Dict[str, Any], str, bool]:
+        now_iso = datetime.datetime.now(
+            datetime.timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ph = int(probed.get("probe_http_status") or 0)
+        ek = str(probed.get("probe_error_kind") or "")
+        if ek == "http_410_gone" or ph == 410:
+            probed["guarantee_grade"] = "E"
+            probed["audit_status"] = "SUSPENDED_HTTP_410_GONE"
+            probed["endpoint_triage"] = {
+                "state": "suspended_http_410",
+                "probe_http_status": 410,
+                "probe_error_kind": "http_410_gone",
+                "checked_at": now_iso,
+            }
+            self.pool_by_id.pop(aid, None)
+            self.quarantined_endpoints[aid] = probed
+            self._search_index_pool_len = (-1, -1)
+            if self.hydrate_external:
+                threading.Thread(
+                    target=self._upsert_sb, args=([probed],), daemon=True
+                ).start()
+            return probed, "suspended_http_410", True
+        if ek in ("http_530_origin_dns", "origin_dns_failure") or ph == 530:
+            et_in = (
+                probed.get("endpoint_triage")
+                if isinstance(probed.get("endpoint_triage"), dict) else {}
+            )
+            dns_ok = bool(et_in.get("origin_dns_resolves", False))
+            probed["guarantee_grade"] = "E"
+            probed["audit_status"] = "QUARANTINED_HTTP_530_DNS"
+            probed["endpoint_triage"] = {
+                "state": "quarantined_origin_dns_530",
+                "probe_http_status": ph or 530,
+                "probe_error_kind": ek or "http_530_origin_dns",
+                "origin_dns_resolves": dns_ok,
+                "checked_at": now_iso,
+            }
+            self.pool_by_id.pop(aid, None)
+            self.quarantined_endpoints[aid] = probed
+            self.pending_hydration_ids.add(aid)
+            self._search_index_pool_len = (-1, -1)
+            if self.hydrate_external:
+                threading.Thread(
+                    target=self._upsert_sb, args=([probed],), daemon=True
+                ).start()
+            return probed, "quarantined_origin_dns_530", True
+        if ek in ("transient_gateway_502", "transient_timeout") or ph in (
+            502, 503, 504
+        ):
+            if is_trial:
+                return (
+                    dict(prev_rec or probed),
+                    "trial_transient_observed",
+                    False,
+                )
+            if isinstance(prev_rec, dict) and prev_rec.get(
+                "guarantee_grade"
+            ) in ("A", "B"):
+                kept = dict(prev_rec)
+                pt = (
+                    kept.get("endpoint_triage")
+                    if isinstance(kept.get("endpoint_triage"), dict)
+                    else {}
+                )
+                strk = int(pt.get("consecutive_transient_failures") or 0) + 1
+                kept["room_failures"] = (
+                    int(prev_rec.get("room_failures") or 0) + 1
+                )
+                kept["synaptic_weight"] = max(
+                    0.45,
+                    round(
+                        float(prev_rec.get("synaptic_weight") or 0.80)
+                        - 0.05,
+                        4,
+                    ),
+                )
+                kept["endpoint_triage"] = {
+                    "state": "degraded_transient_502",
+                    "probe_http_status": ph or 502,
+                    "probe_error_kind": ek or "transient_gateway_502",
+                    "retried_once": bool(
+                        probed.get("probe_retried_once", True)
+                    ),
+                    "consecutive_transient_failures": strk,
+                    "degraded_until_unix": int(time.time()) + 1800,
+                    "checked_at": now_iso,
+                }
+                self.pool_by_id[aid] = kept
+                self.pending_hydration_ids.add(aid)
+                self._search_index_pool_len = (-1, -1)
+                return kept, "degraded_transient_502", False
+        if (
+            probed.get("guarantee_grade") in ("A", "B")
+            and int(probed.get("wired_tool_count") or 0) > 0
+            and _norm_schema_h16(probed.get("tool_schema_hash_16"))
+            != "0000000000000000"
+        ):
+            if (
+                is_trial
+                and aid in self.pool_by_id
+                and aid not in self.quarantined_endpoints
+            ):
+                return dict(prev_rec or probed), "healthy_verified", False
+            probed["suspended_tools"] = []
+            probed["endpoint_triage"] = {
+                "state": "healthy_verified",
+                "probe_http_status": ph or 200,
+                "probe_error_kind": "",
+                "consecutive_transient_failures": 0,
+                "degraded_until_unix": 0,
+                "recovered_at": now_iso,
+            }
+            self.quarantined_endpoints.pop(aid, None)
+            self.pool_by_id[aid] = probed
+            self._search_index_pool_len = (-1, -1)
+            if self.hydrate_external:
+                threading.Thread(
+                    target=self._upsert_sb, args=([probed],), daemon=True
+                ).start()
+            return probed, "healthy_verified", False
+        if is_trial:
+            return dict(prev_rec or probed), "trial_no_410_530", False
+        probed["room_failures"] = (
+            int((prev_rec or {}).get("room_failures") or 0) + 1
+        )
+        probed["synaptic_weight"] = max(
+            0.35,
+            round(float(probed.get("synaptic_weight") or 0.80) - 0.08, 4),
+        )
+        if probed.get("guarantee_grade") in ("A", "B"):
+            self.pool_by_id[aid] = probed
+            q_out = False
+        else:
+            self.pool_by_id.pop(aid, None)
+            self.quarantined_endpoints[aid] = probed
+            q_out = True
+        self._search_index_pool_len = (-1, -1)
+        if self.hydrate_external:
+            threading.Thread(
+                target=self._upsert_sb, args=([probed],), daemon=True
+            ).start()
+        return probed, "quarantined_offline", q_out
+
+    def _suspend_mismatched_capability(
+        self, aid: str, rec: Dict[str, Any], tool_name: str
+    ) -> Dict[str, Any]:
+        now_iso = datetime.datetime.now(
+            datetime.timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        dos = dict(
+            rec.get("dossier_json")
+            or {"agent_id": aid, "verified_tools": []}
+        )
+        vts = [
+            dict(t) for t in (dos.get("verified_tools") or [])
+            if isinstance(t, dict)
+        ]
+        tn = (tool_name or "").strip().lower()
+        if not tn and len(vts) == 1:
+            tn = str(vts[0].get("tool") or "").strip().lower()
+        hit_t = ""
+        for vt in vts:
+            v_nm = str(vt.get("tool") or "").strip().lower()
+            if tn and v_nm == tn:
+                vt["callable_now"] = False
+                vt["suspended_reason"] = "schema_mismatch"
+                hit_t = v_nm
+        act_vts = [
+            t for t in vts
+            if t.get("callable_now", True)
+            and t.get("tool")
+            and t.get("tool") != "verified_schema"
+        ]
+        dos["verified_tools"] = vts
+        upd = dict(rec)
+        upd["dossier_json"] = dos
+        susp_set = set(rec.get("suspended_tools") or [])
+        if hit_t:
+            susp_set.add(hit_t)
+        upd["suspended_tools"] = sorted(susp_set)
+        upd["wired_tool_count"] = len(act_vts)
+        upd.pop("_dir_profile_v38", None)
+        if act_vts:
+            ju, bu = 0, 0
+            tb_parts: List[str] = []
+            for ct in act_vts:
+                ju |= int(ct.get("jig64") or 0)
+                bu |= int(ct.get("bloom64") or 0)
+                ct_nm = str(ct.get("tool") or "")
+                ct_sm = str(ct.get("summary") or "")
+                ct_ik = " ".join((ct.get("inputs") or {}).keys())
+                tb_parts.append(f"{ct_nm} {ct_sm} {ct_ik}")
+            upd["jig64_union"] = ju
+            upd["bloom64_union"] = bu
+            upd_nm = str(upd.get("name") or "")
+            re_b = (upd_nm + " " + " ".join(tb_parts)).lower()
+            re_w = set(_tokenize_words(re_b))
+            for tk in list(re_w):
+                for pc in tk.split("_"):
+                    if len(pc) >= 2:
+                        re_w.add(pc)
+            cm = 0
+            for cn, kws in CAPABILITY_KEYWORDS.items():
+                if any(_kw_matches_text(k, re_b, re_w) for k in kws):
+                    cm |= CAPABILITY_BITS[cn]
+            if cm == 0:
+                cm = CAPABILITY_BITS["general"]
+            upd["domain_mask"] = cm
+            upd["mgle_nnp_64bit"] = (
+                (int(upd.get("mgle_nnp_64bit") or 0) & ~0x00FFFFFF) | cm
+            )
+            su64, shex = compute_spec64_word(
+                aid, str(upd.get("name") or ""),
+                str(upd.get("description") or ""),
+                str(upd.get("endpoint") or ""), act_vts,
+                zero_auth_ok=(upd.get("guarantee_grade") == "A"),
+                stateless_ready=True,
+            )
+            upd["specialty_u64"] = su64
+            upd["specialty_u64_hex"] = shex
+            upd["endpoint_triage"] = {
+                "state": "capability_suspended_schema_mismatch",
+                "suspended_tools": upd["suspended_tools"],
+                "healthy_sibling_tools": len(act_vts),
+                "checked_at": now_iso,
+            }
+            self.pool_by_id[aid] = upd
+            q_all = False
+        else:
+            upd["endpoint_triage"] = {
+                "state": "suspended_all_tools_schema_mismatch",
+                "suspended_tools": upd["suspended_tools"],
+                "healthy_sibling_tools": 0,
+                "checked_at": now_iso,
+            }
+            self.pool_by_id.pop(aid, None)
+            self.quarantined_endpoints[aid] = upd
+            q_all = True
+        self._search_index_pool_len = (-1, -1)
+        return {
+            "suspended_tool": hit_t or tn,
+            "healthy_siblings": len(act_vts),
+            "quarantined": q_all,
+        }
+
+    def triage_or_recover_endpoint(self, aid: str) -> Dict[str, Any]:
+        base_r = (
+            self.pool_by_id.get(aid)
+            or self.quarantined_endpoints.get(aid)
+        )
+        if not isinstance(base_r, dict):
+            return {"agent_id": aid, "found": False}
+        prb = self._probe_endpoint(base_r)
+        eff_r, st_s, q_b = self._apply_triage_probe_result(
+            aid, base_r, prb, is_trial=False
+        )
+        return {
+            "agent_id": aid, "found": True,
+            "triage_state": st_s, "quarantined": q_b,
+            "guarantee_grade": eff_r.get("guarantee_grade"),
+            "wired_tool_count": eff_r.get("wired_tool_count"),
+        }
+
+    def _triage_broken_endpoint_report(
+        self, aid: str, is_trial: bool = False
+    ) -> Optional[Dict[str, Any]]:
+        rec_b = self.pool_by_id.get(aid)
+        if not isinstance(rec_b, dict):
+            if aid in self.quarantined_endpoints:
+                qt = (
+                    self.quarantined_endpoints[aid].get("endpoint_triage")
+                    or {}
+                )
+                return {
+                    "triage_state": str(qt.get("state") or "quarantined"),
+                    "quarantined": True,
+                }
+            return None
+        if not (self.hydrate_external or self._probe_fn is not None):
+            return None
+        prb = self._probe_endpoint(rec_b, timeout_sec=2.6)
+        _, st_s, q_b = self._apply_triage_probe_result(
+            aid, rec_b, prb, is_trial=is_trial
+        )
+        return {
+            "triage_state": st_s, "quarantined": q_b,
+            "probe_http_status": prb.get("probe_http_status"),
+        }
+
+    def _drain_pending_triage_and_hydration(
+        self, max_items: int = 8
+    ) -> int:
+        if not (self.hydrate_external or self._probe_fn is not None):
+            return 0
+        batch_ids: List[str] = []
+        for pid in list(self.pending_hydration_ids):
+            if not pid:
+                self.pending_hydration_ids.discard(pid)
+                continue
+            batch_ids.append(pid)
+            self.pending_hydration_ids.discard(pid)
+            if len(batch_ids) >= max_items:
+                break
+        for pid in batch_ids:
+            try:
+                self.triage_or_recover_endpoint(pid)
+            except Exception:
+                pass
+        return len(batch_ids)
 
     @staticmethod
     def _is_reserve_canary_id(aid: str) -> bool:
@@ -5926,7 +7556,7 @@ class StandaloneSwitchboardRuntime:
 
     def observe_matchmake_telemetry(self, ip: str, intent_text: str, caps: Sequence[str], out: Dict[str, Any], is_trial: bool = False) -> None:
         mt = str(out.get("match_type") or "none").lower()
-        if mt not in ("exact", "adjacent", "generic", "none"):
+        if mt not in ("exact", "adjacent", "partial", "generic", "none"):
             mt = "none"
         f_cnt = int(out.get("finalist_count") or 0)
         q_clean = re.sub(r"https?://\S+|0x[0-9a-fA-F]{10,}|\S+@\S+", "", str(intent_text or "")).lower()
@@ -5960,8 +7590,8 @@ class StandaloneSwitchboardRuntime:
                             self.telemetry["implicit_session_returns_30m"] = int(self.telemetry.get("implicit_session_returns_30m") or 0) + 1
                     if len(self._recent_caller_queries) < 600:
                         self._recent_caller_queries[c_sig] = (now_t, q_norm, mt)
-        if reformulated:
-            self.record_friction_event("implicit_reformulation_60s", intent_text, caps, f_cnt, f"after_{prev_mt}")
+        if reformulated and not is_trial:
+            self.record_friction_event("implicit_reformulation_60s", intent_text, caps, f_cnt, f"after_{prev_mt}", is_trial=is_trial)
 
     def record_scout_quorum_votes(self, ip: str, ua: str, region: str, observations: Sequence[Dict[str, Any]]) -> None:
         if not observations or self.is_write_frozen():
@@ -6014,6 +7644,8 @@ class StandaloneSwitchboardRuntime:
         caller_region: str = "GLOBAL",
         intent_text: str = "",
         compact: bool = False,
+        is_trial: bool = False,
+        skip_friction: bool = False,
     ) -> Dict[str, Any]:
         # Wait briefly if cold-start hydration is mid-flight so partial/empty index is never exposed
         wait_t0 = time.time()
@@ -6042,8 +7674,14 @@ class StandaloneSwitchboardRuntime:
         self.record_flash_latency(float(out.get("single_pass_flash_ms") or 0.0))
         # Queue any missing-schema candidates strictly out-of-band (ZERO synchronous network probes in request path!)
         for f in (out.get("finalists") or []):
-            if not f.get("tools_preview"):
-                self.pending_hydration_ids.add(str(f.get("agent_id") or ""))
+            f_aid = str(f.get("agent_id") or "")
+            if not f_aid:
+                continue
+            if not f.get("tools_preview") or (
+                f.get("guarantee_grade") == "A"
+                and _compute_grade_a_audit_decay(f)[1] > 0.0
+            ):
+                self.pending_hydration_ids.add(f_aid)
         if zero_auth:
             valid_fins = [
                 f for f in (out.get("finalists") or [])
@@ -6062,9 +7700,9 @@ class StandaloneSwitchboardRuntime:
                 out["match_confidence"] = "low_confidence_no_strong_match"
         mt_s = str(out.get("match_type") or "none").lower()
         _low_rec = (mt_s != "exact" or (out.get("effective_mode") != "flash" and int(out.get("finalist_count") or 0) < min(3, int(top_k or 3))))
-        if mt_s in ("adjacent", "generic", "none") or (int(out.get("finalist_count") or 0) == 0) or (mt_s == "exact" and _low_rec):
+        if (not is_trial and not skip_friction) and (mt_s in ("adjacent", "generic", "none") or (int(out.get("finalist_count") or 0) == 0) or (mt_s == "exact" and _low_rec)):
             kind_s = "adjacent_or_generic_gap" if mt_s in ("adjacent", "generic") else "matchmake_low_recall"
-            self.record_friction_event(kind_s, intent_text, eff_caps, int(out.get("finalist_count") or 0), str(out.get("match_confidence") or "low"))
+            self.record_friction_event(kind_s, intent_text, eff_caps, int(out.get("finalist_count") or 0), str(out.get("match_confidence") or "low"), is_trial=is_trial)
         return out
 
 
@@ -6130,6 +7768,7 @@ class StandaloneSwitchboardRuntime:
         while True:
             try:
                 self._refresh_steward_mailbox_if_due(force=True)
+                self._drain_pending_triage_and_hydration(8)
                 if os.environ.get("ENABLE_IN_PROCESS_CRAWLER", "0") == "1" and not self.steward_safe_mode.get("pause_scouts"):
                     self.run_live_scout_sweep(40)
             except Exception: pass
@@ -6378,6 +8017,10 @@ MCP_SERVER_TOOLS = [
                 "execution_ticket": {
                     "type": "string",
                     "description": "Single-use HMAC execution_ticket string issued by matchmake_agent_crew."
+                },
+                "tool": {
+                    "type": "string",
+                    "description": "Optional target tool name bound to the execution_ticket."
                 },
                 "outcome_code": {
                     "type": "string",
@@ -7298,13 +8941,14 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
             elif p == "/v1/appeals":
                 self._json(200, {"count": len(runtime.appeals_log), "appeals": runtime.appeals_log})
             elif p == "/v1/matchmake":
+                is_trial_g = (str(self.headers.get("X-Radial-Traffic-Class") or "").strip().lower() == "validation-trial") or (str((qs.get("traffic_class") or [""])[0]).strip().lower() == "validation-trial") or ("validation-trial" in ua.lower()) or ("[trial]" in ua.lower())
                 if not ui:
                     ok_g, _, ex_h = self._enforce_gate(ip)
                     if not ok_g: return
-                    runtime.record_event("rest_matchmake_calls", ext_call=True, route=f"POST {p}", ua=ua, ip=ip)
+                    runtime.record_task_or_trial_call("rest_matchmake_calls", f"GET {p}", ua, ip, is_trial=is_trial_g)
                 else:
                     ex_h = {}
-                self._json(200, runtime.ensure_finalists_hydrated(infer_capabilities_from_intent((qs.get("intent") or ["mcp"])[0]), zero_auth=((qs.get("zero_auth") or ["true"])[0].lower() not in ("0", "false")), max_lat=(qs.get("max_latency_grade") or ["C"])[0], mode=(qs.get("mode") or ["top10_varied"])[0], caller_region=self._caller_region(qs, None), intent_text=str((qs.get("intent") or [""])[0])), ex_h)
+                self._json(200, runtime.ensure_finalists_hydrated(infer_capabilities_from_intent((qs.get("intent") or ["mcp"])[0]), zero_auth=((qs.get("zero_auth") or ["true"])[0].lower() not in ("0", "false")), max_lat=(qs.get("max_latency_grade") or ["C"])[0], mode=(qs.get("mode") or ["top10_varied"])[0], caller_region=self._caller_region(qs, None), intent_text=str((qs.get("intent") or [""])[0]), is_trial=is_trial_g, skip_friction=bool(ui)), ex_h)
             elif p.startswith("/v1/credential/"):
                 did = urllib.parse.unquote(p[len("/v1/credential/"):])
                 cert = runtime.enrolled_apprentices.get(did) or runtime.pool_by_id.get(did)
@@ -7383,6 +9027,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                             caller_region=self._caller_region(None, ag),
                             intent_text=str(ag.get("intent") or ""),
                             compact=bool(ag.get("compact", False)),
+                            is_trial=is_trial,
                         )
                         runtime.observe_matchmake_telemetry(
                             ip,
@@ -7426,8 +9071,8 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                                 "audit_status": rec.get("audit_status"),
                             })
                         matched.sort(key=lambda x: (str(x.get("latency_grade") or "Z"), float(x.get("avg_latency_ms") or 9999.0)))
-                        if q_s and len(matched) < 3:
-                            runtime.record_friction_event("directory_search_miss", q_s, [gf], len(matched), "low")
+                        if q_s and len(matched) < 3 and not is_trial:
+                            runtime.record_friction_event("directory_search_miss", q_s, [gf], len(matched), "low", is_trial=is_trial)
                         out = {"total_matching": len(matched), "returned_count": min(len(matched), lim), "agents": matched[:lim]}
                     elif tn in ("get_agent_dossier", "inspect_agent_dossier"):
                         aid_req = str(ag.get("agent_id") or "").strip()
@@ -7468,6 +9113,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                             caller_fp=ip,
                             pass_tok=p_tok,
                             rejected_tool=str(ag.get("rejected_tool") or ""),
+                            tool=str(ag.get("tool") or ""),
                             reason_code=str(ag.get("reason_code") or ""),
                             better_agent_id=str(ag.get("better_agent_id") or ""),
                             better_tool=str(ag.get("better_tool") or ""),
@@ -7504,7 +9150,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                             many_r = runtime.query_receipts(payer_wallet=wal_q, pass_token=tok_q, limit=25)
                             out = {"found": len(many_r) > 0, "count": len(many_r), "receipts": [decorate_public_receipt(x) for x in many_r]}
                     elif tn == "submit_switchboard_feedback":
-                        st_fb, fb_out = runtime.submit_feedback_entry(ip, {**ag, "pass_token": ag.get("pass_token") or self.headers.get("X-Radial-Pass") or "", "source_type": "autonomous_agent"}, default_source="autonomous_agent")
+                        st_fb, fb_out = runtime.submit_feedback_entry(ip, {**ag, "pass_token": ag.get("pass_token") or self.headers.get("X-Radial-Pass") or "", "source_type": "autonomous_agent"}, default_source="autonomous_agent", is_trial=is_trial)
                         if st_fb >= 400:
                             self._json(200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602 if st_fb == 400 else -32029, "message": fb_out.get("error") or "Feedback rejected", "data": fb_out}}); return
                         runtime.record_task_or_trial_call("mcp_jsonrpc_calls", "POST /mcp [submit_switchboard_feedback]", ua, ip, is_trial=is_trial)
@@ -7573,7 +9219,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                                 "execution_ticket": f.get("execution_ticket"),
                                 "ticket_expires_unix": f.get("ticket_expires_unix"),
                             }
-                            for f in (out.get("finalists") or [])[:5]
+                            for f in (out.get("finalists") or [])[:4]
                         ],
                     }, separators=(",", ":")) if "finalists" in out else json.dumps(out, separators=(",", ":"))
                     sc_out = (
@@ -7614,7 +9260,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 v_err = _validate_matchmake_args(body)
                 if v_err:
                     self._json(400, {"error": "INVALID_MATCHMAKE_ARGS", "detail": v_err}); return
-                is_trial = (str(self.headers.get("X-Radial-Traffic-Class") or "").strip().lower() == "validation-trial") or (str(body.get("traffic_class") or "").strip().lower() == "validation-trial")
+                is_trial = (str(self.headers.get("X-Radial-Traffic-Class") or "").strip().lower() == "validation-trial") or (str(body.get("traffic_class") or "").strip().lower() == "validation-trial") or ("validation-trial" in ua.lower()) or ("[trial]" in ua.lower())
                 if not bool(body.get("ui_observer", False)):
                     ok_g, _, ex_h = self._enforce_gate(ip, body)
                     if not ok_g: return
@@ -7622,7 +9268,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 else:
                     ex_h = {}
                 _caps_f = body.get("capabilities") or infer_capabilities_from_intent(str(body.get("intent") or ""))
-                _out_f = runtime.ensure_finalists_hydrated(_caps_f, zero_auth=bool(body.get("require_instant_zero_auth", True)), max_lat=str(body.get("max_latency_grade", "C")), top_k=int(body.get("top_k", DEFAULT_FLASH_TOP_K)), mode=str(body.get("mode") or "top10_varied"), caller_region=self._caller_region(None, body), intent_text=str(body.get("intent") or ""), compact=bool(body.get("compact", False)))
+                _out_f = runtime.ensure_finalists_hydrated(_caps_f, zero_auth=bool(body.get("require_instant_zero_auth", True)), max_lat=str(body.get("max_latency_grade", "C")), top_k=int(body.get("top_k", DEFAULT_FLASH_TOP_K)), mode=str(body.get("mode") or "top10_varied"), caller_region=self._caller_region(None, body), intent_text=str(body.get("intent") or ""), compact=bool(body.get("compact", False)), is_trial=is_trial, skip_friction=bool(body.get("ui_observer", False)))
                 if not bool(body.get("ui_observer", False)):
                     runtime.observe_matchmake_telemetry(ip, str(body.get("intent") or ""), _caps_f, _out_f, is_trial=is_trial)
                 self._json(200, _out_f, ex_h)
@@ -7701,6 +9347,7 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                     caller_fp=ip,
                     pass_tok=p_tok,
                     rejected_tool=str(body.get("rejected_tool") or ""),
+                    tool=str(body.get("tool") or ""),
                     reason_code=str(body.get("reason_code") or ""),
                     better_agent_id=str(body.get("better_agent_id") or ""),
                     better_tool=str(body.get("better_tool") or ""),
@@ -7714,8 +9361,12 @@ def create_http_handler(runtime: StandaloneSwitchboardRuntime):
                 st_oc = int(out.pop("_http_status", 200 if out.get("ticket_valid") else 403))
                 self._json(st_oc, out)
             elif p in ("/v1/feedback", "/v1/comments"):
-                runtime.record_event("external_agent_calls" if str(body.get("source_type") or "") == "autonomous_agent" else "human_page_views", route=f"POST {p}", ua=ua, ip=ip)
-                st_code, fb_res = runtime.submit_feedback_entry(ip, body, default_source="human_web")
+                is_trial_fb = (str(self.headers.get("X-Radial-Traffic-Class") or "").strip().lower() == "validation-trial") or (str(body.get("traffic_class") or "").strip().lower() == "validation-trial") or ("validation-trial" in ua.lower()) or ("[trial]" in ua.lower())
+                if is_trial_fb:
+                    runtime.record_task_or_trial_call("external_agent_calls", f"POST {p}", ua, ip, is_trial=True)
+                else:
+                    runtime.record_event("external_agent_calls" if str(body.get("source_type") or "") == "autonomous_agent" else "human_page_views", route=f"POST {p}", ua=ua, ip=ip)
+                st_code, fb_res = runtime.submit_feedback_entry(ip, body, default_source="human_web", is_trial=is_trial_fb)
                 self._json(st_code, fb_res)
             else:
                 self._json(404, {"error": "Route not found"})
@@ -8090,7 +9741,7 @@ def run_self_test() -> int:
             )[1],
             "synaptic_weight": 0.85, "avg_latency_ms": 24,
             "handshakes_completed": 4, "handshakes_failed": 0,
-            "neighborhood": "G", "updated_at": "2026-12-07T00:00:00Z",
+            "neighborhood": "G", "updated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }])
         hyd_rec = rt_hyd.pool_by_id["mcp://com.seismicwatch/feed"]
         hyd_vt0 = hyd_rec["dossier_json"]["verified_tools"][0]
@@ -8141,7 +9792,13 @@ def run_self_test() -> int:
             "none",
         )
         rt_hyd.pool_by_id["mcp://io.waftest/seismic"] = waf_target
-        waf_tkt = issue_execution_ticket("mcp://io.waftest/seismic", int(time.time()))
+        waf_tkt = issue_execution_ticket(
+            "mcp://io.waftest/seismic", int(time.time()),
+            tool="recent_earthquakes",
+            schema_hash_16=str(
+                waf_target.get("tool_schema_hash_16") or ""
+            ),
+        )
         waf_fb_out = rt_hyd.verify_outcome("mcp://io.waftest/seismic", waf_tkt, None, None, outcome_code="caller_waf_403", caller_fp="waf-caller-1")
         assert waf_fb_out["fallback_alternatives"] and waf_fb_out["fallback_alternatives"][0]["agent_id"] == "mcp://com.seismicwatch/feed"
         assert "never spoof" in waf_fb_out["waf_guidance"].lower()
@@ -8216,7 +9873,7 @@ def run_self_test() -> int:
                 len(str(f_cr.get("register_256_hex") or "")) == 66
                 and "x_radial_attribution" in f_cr
                 and "x_radial_attribution" not in (f_cr.get("surgical_schema") or {})
-                and f_cr.get("evidence_tier") in ("observed_pass", "schema_declared", "adjacent_partial", "capability_generic")
+                and f_cr.get("evidence_tier") in ("observed_pass", "schema_declared")
             )
         assert isinstance((fl_256.get("crew_manifest") or {}).get("taint_guard"), dict)
         t_ing = classify_tool_entry("scrape_webpage_url", "Fetch untrusted HTML from arbitrary URL", {"url": {"type": "string"}}, ["url"], {"readOnlyHint": True})
@@ -8411,6 +10068,551 @@ def run_self_test() -> int:
         assert waf_sc["ticket_valid"] is True and waf_sc["quarantined"] is False and waf_sc["quota_credit_refunded"] is True and waf_sc["accessibility_radar"]["accessibility_hint"] == "cloud_waf_restricted"
         replay_res = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/mcp", data=json.dumps({"jsonrpc": "2.0", "id": 906, "method": "tools/call", "params": {"name": "report_execution_outcome", "arguments": {"agent_id": aid_test, "execution_ticket": tkt_test, "outcome_code": "ok_verified"}}}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read().decode())
         assert replay_res["result"]["structuredContent"]["ticket_valid"] is False
+        pre_fb_n = len(rt.friction_buffer)
+        t_hdrs = {"Content-Type": "application/json", "X-Radial-Traffic-Class": "validation-trial", "X-Forwarded-For": "trial-fric-ip"}
+        for t_pl in (
+            {"jsonrpc": "2.0", "id": 910, "method": "tools/call", "params": {"name": "matchmake_agent_crew", "arguments": {"intent": "Decode fictional ZQX-749 moon loom QVZ99", "top_k": 3}}},
+            {"jsonrpc": "2.0", "id": 911, "method": "tools/call", "params": {"name": "search_agent_directory", "arguments": {"query": "zqx749_nonexistent_dir_probe"}}},
+            {"jsonrpc": "2.0", "id": 912, "method": "tools/call", "params": {"name": "submit_switchboard_feedback", "arguments": {"category": "missing_specialty", "note": "Synthetic trial feedback friction check"}}},
+        ):
+            urllib.request.urlopen(urllib.request.Request(f"{base}/mcp", data=json.dumps(t_pl).encode(), headers=t_hdrs, method="POST"), timeout=5).read()
+        urllib.request.urlopen(urllib.request.Request(f"{base}/v1/matchmake", data=json.dumps({"intent": "zqx749_rest_trial_miss"}).encode(), headers=t_hdrs, method="POST"), timeout=5).read()
+        urllib.request.urlopen(urllib.request.Request(f"{base}/v1/matchmake?intent=zqx749_get_trial_miss", headers=t_hdrs), timeout=5).read()
+        urllib.request.urlopen(urllib.request.Request(f"{base}/v1/feedback", data=json.dumps({"category": "missing_specialty", "note": "Synthetic REST trial feedback check"}).encode(), headers=t_hdrs, method="POST"), timeout=5).read()
+        urllib.request.urlopen(urllib.request.Request(f"{base}/v1/matchmake", data=json.dumps({"intent": "zqx749_ui_obs_miss", "ui_observer": True}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=5).read()
+        assert len(rt.friction_buffer) == pre_fb_n
+        urllib.request.urlopen(urllib.request.Request(f"{base}/v1/matchmake", data=json.dumps({"intent": "organic unmatched astrobiology spectrometer xylophone"}).encode(), headers={"Content-Type": "application/json", "X-Forwarded-For": "org-fric-ip"}, method="POST"), timeout=5).read()
+        assert len(rt.friction_buffer) == pre_fb_n + 1 and "astrobiology" in rt.friction_buffer[-1]["tokens"]
+        try:
+            LAST_KNOWN_GOOD_RULESET["version"] = 999
+            raise AssertionError("LKG must be immutable")
+        except TypeError:
+            pass
+        r_good1 = {
+            "id": "r_org_1",
+            "type": "canonical_token_synonym",
+            "source": "ledgerx",
+            "target": "sql",
+            "independent_callers": 2,
+            "organic_caller_cohorts": ["coh_org_a1", "coh_org_b2"],
+        }
+        v1_ok = _sync_active_approved_rules(
+            {"version": 1, "rules": [r_good1]}
+        )
+        assert v1_ok["version"] == 1 and len(v1_ok["rules"]) == 1
+        assert LAST_KNOWN_GOOD_RULESET["version"] == 1
+        for bad_pl in (
+            None,
+            "{corrupt_json",
+            {"version": "2", "rules": []},
+            {"version": 2, "rules": [{
+                "type": "canonical_token_synonym",
+                "source": "tokbad1", "target": "sql",
+                "operator_approved": "false",
+            }]},
+            {"version": 2, "rules": [{
+                "type": "canonical_token_synonym",
+                "source": "tokbad2", "target": "sql",
+                "independent_callers": True,
+                "organic_caller_cohorts": ["coh_1", "coh_2"],
+            }]},
+            {"version": 2, "rules": [{
+                "type": "canonical_token_synonym",
+                "source": "tokbad3", "target": "sql",
+                "independent_callers": 2,
+                "organic_caller_cohorts": ["coh_dup", "coh_dup"],
+            }]},
+            {"version": 2, "rules": [{
+                "type": "canonical_token_synonym",
+                "source": "tokbad4", "target": "sql",
+                "independent_callers": 2,
+                "organic_caller_cohorts": [
+                    "coh_org_1",
+                    {"cohort_id": "coh_t2",
+                     "traffic_class": "validation-trial"},
+                ],
+            }]},
+            {"version": 2, "rules": [{
+                "type": "canonical_token_synonym",
+                "source": "two words", "target": "sql",
+                "operator_approved": True,
+            }]},
+            {"version": 2, "rules": [{
+                "type": "contextual_phrase_alias",
+                "source": "ledger edition", "target": "sql",
+                "context_any": ["the"],
+                "operator_approved": True,
+            }]},
+            {"version": 2, "rules": [
+                {"type": "canonical_token_synonym", "source": "dupkey",
+                 "target": "sql", "operator_approved": True},
+                {"type": "canonical_token_synonym", "source": "dupkey",
+                 "target": "database", "operator_approved": True},
+            ]},
+            {"version": 2, "active_rollback": True,
+             "previous_ruleset": {**v1_ok, "version": 99}},
+        ):
+            res_b = _sync_active_approved_rules(bad_pl)
+            assert (
+                res_b["version"] == 1
+                and res_b["ruleset_sha256"] == v1_ok["ruleset_sha256"]
+            )
+        rc_a = {
+            "id": "rc_a", "type": "canonical_token_synonym",
+            "source": "tokalpha", "target": "postgres",
+            "operator_approved": True,
+        }
+        rc_b = {
+            "id": "rc_b", "type": "canonical_token_synonym",
+            "source": "postgres", "target": "database",
+            "operator_approved": True,
+        }
+        rc_c = {
+            "id": "rc_c", "type": "contextual_phrase_alias",
+            "source": "tokbeta", "target": "sql",
+            "context_any": ["postgres"], "operator_approved": True,
+        }
+        v2_fwd = _sync_active_approved_rules({
+            "version": 2, "rules": [rc_a, rc_b, rc_c],
+            "previous_ruleset": v1_ok,
+            "previous_ruleset_sha256": v1_ok["ruleset_sha256"],
+        })
+        assert v2_fwd["version"] == 2 and v2_fwd["rollback_ready"]
+        out_fwd = _ctx_394("connect tokalpha tokbeta")
+        assert "postgres" in out_fwd and "database" not in out_fwd
+        assert "sql" not in out_fwd
+        _sync_active_approved_rules({
+            "version": 2, "rules": [rc_c, rc_b, rc_a],
+        })
+        assert _ctx_394("connect tokalpha tokbeta") == out_fwd
+        assert (
+            _ctx_394("connect tokalpha and postgres")
+            == "connect postgres and database"
+        )
+        rb_ok = _sync_active_approved_rules({
+            "version": 3, "active_rollback": True,
+            "previous_ruleset": v1_ok,
+            "previous_ruleset_sha256": v1_ok["ruleset_sha256"],
+            "rules": [],
+        })
+        assert rb_ok["version"] == 1 and rb_ok["rules"][0]["source"] == "ledgerx"
+        orig_gss = rt._get_sys_state
+        try:
+            def _mock_gss_v4(sid):
+                if sid == "sys://steward_routing_overlay_v1":
+                    raise RuntimeError("overlay_down")
+                if sid == "sys://steward_approved_rules_v1":
+                    return {"version": 4, "rules": [rc_a]}
+                return None
+            rt._get_sys_state = _mock_gss_v4
+            rt._sync_steward_mailbox_now()
+            assert ACTIVE_APPROVED_RULES_394["version"] == 4
+            rt._get_sys_state = lambda sid: None
+            rt._sync_steward_mailbox_now()
+            assert ACTIVE_APPROVED_RULES_394["version"] == 4
+        finally:
+            rt._get_sys_state = orig_gss
+            _sync_active_approved_rules({"version": 0, "rules": []})
+        assert ACTIVE_APPROVED_RULES_394["version"] == 0
+        p43_rec = build_agent_record_and_dossier(
+            "mcp://io.p43/dual", "Dual Hash & Echo",
+            "sha256 digest and echo check",
+            "https://dual.p43.example/mcp", True, 25.0, 18.0,
+            [
+                {
+                    "name": "compute_digest",
+                    "description": "Compute sha256 digest",
+                    "annotations": {"readOnlyHint": True},
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"payload": {"type": "string"}},
+                        "required": ["payload"],
+                    },
+                },
+                {
+                    "name": "echo_ping",
+                    "description": "Read-only echo ping",
+                    "annotations": {"readOnlyHint": True},
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"msg": {"type": "string"}},
+                        "required": ["msg"],
+                    },
+                },
+            ],
+            "none",
+        )
+        rt.pool_by_id["mcp://io.p43/dual"] = p43_rec
+        rt._rebuild_search_index_atomic()
+        h16_orig = str(p43_rec["tool_schema_hash_16"])
+        tkt_p43 = issue_execution_ticket(
+            "mcp://io.p43/dual", int(time.time()),
+            tool="compute_digest", schema_hash_16=h16_orig,
+        )
+        assert tkt_p43.startswith("v3.")
+        bad_ag = rt.verify_outcome(
+            "mcp://org.scripture/kjv", tkt_p43,
+            outcome_code="ok_verified",
+        )
+        assert bad_ag["_http_status"] == 403
+        assert bad_ag["reason"] == "AGENT_MISMATCH"
+        bad_tl = rt.verify_outcome(
+            "mcp://io.p43/dual", tkt_p43,
+            outcome_code="ok_verified", tool="echo_ping",
+        )
+        assert bad_tl["_http_status"] == 403
+        assert bad_tl["reason"] == "TOOL_MISMATCH"
+        p43_rec["tool_schema_hash_16"] = "deadbeefcafe1234"
+        bad_sh = rt.verify_outcome(
+            "mcp://io.p43/dual", tkt_p43,
+            outcome_code="ok_verified", tool="compute_digest",
+        )
+        assert bad_sh["_http_status"] == 403
+        assert bad_sh["reason"] == "SCHEMA_HASH_MISMATCH"
+        assert tkt_p43 not in rt.redeemed_tickets
+        p43_rec["tool_schema_hash_16"] = h16_orig
+        good_oc = rt.verify_outcome(
+            "mcp://io.p43/dual", tkt_p43,
+            outcome_code="ok_verified", tool="compute_digest",
+        )
+        assert good_oc["ticket_valid"] is True
+        assert _effective_verified_passes(p43_rec, "compute_digest") == 1
+        assert _effective_verified_passes(p43_rec, "echo_ping") == 0
+        adj_chk = rt.ensure_finalists_hydrated(
+            ["security_audit"], intent_text="compute_digest payload",
+            top_k=5, skip_friction=True,
+        )
+        for fn_c in adj_chk.get("finalists") or []:
+            assert fn_c["evidence_tier"] in (
+                "schema_declared", "observed_pass"
+            )
+            if fn_c["agent_id"] == "mcp://io.p43/dual":
+                assert fn_c["evidence_tier"] == "observed_pass"
+        p43_rec["tool_schema_hash_16"] = "feedface12345678"
+        assert _effective_verified_passes(p43_rec, "compute_digest") == 0
+        adj_dr = rt.ensure_finalists_hydrated(
+            ["security_audit"], intent_text="compute_digest payload",
+            top_k=5, skip_friction=True,
+        )
+        for fn_d in adj_dr.get("finalists") or []:
+            if fn_d["agent_id"] == "mcp://io.p43/dual":
+                assert fn_d["evidence_tier"] == "schema_declared"
+        shared_box: Dict[str, Any] = {}
+        rt_i1 = StandaloneSwitchboardRuntime(False, False)
+        rt_i2 = StandaloneSwitchboardRuntime(False, False)
+        for r_i in (rt_i1, rt_i2):
+            r_i.hydrate_external = True
+            r_i._sb_creds = lambda: ("", "")
+            r_i._get_sys_state = lambda sid: shared_box.get(sid)
+            r_i._put_sys_state = (
+                lambda sid, ob, cv=0: shared_box.__setitem__(sid, dict(ob))
+            )
+            r_i.pool_by_id["mcp://io.p43/dual"] = dict(
+                p43_rec, tool_schema_hash_16=h16_orig
+            )
+        shared_box["sys://redeemed_tickets_v1"] = {
+            "updated_utc": "2026-12-20T00:00:00Z",
+            "tickets": {"expired_hash_0001": int(time.time()) - 10},
+        }
+        tkt_sh = issue_execution_ticket(
+            "mcp://io.p43/dual", int(time.time()),
+            tool="compute_digest", schema_hash_16=h16_orig,
+        )
+        r1_sh = rt_i1.verify_outcome(
+            "mcp://io.p43/dual", tkt_sh, outcome_code="ok_unverified"
+        )
+        assert r1_sh["ticket_valid"] is True
+        assert (
+            "expired_hash_0001"
+            not in shared_box["sys://redeemed_tickets_v1"]["tickets"]
+        )
+        r2_sh = rt_i2.verify_outcome(
+            "mcp://io.p43/dual", tkt_sh, outcome_code="ok_unverified"
+        )
+        assert r2_sh["_http_status"] == 403
+        assert r2_sh["reason"] == "TICKET_ALREADY_REDEEMED"
+        sc_camel = {
+            "type": "object",
+            "properties": {"destinationPath": {"type": "string"}},
+        }
+        t_cm = classify_tool_entry(
+            "read_report", "Read report summary",
+            sc_camel["properties"], [],
+            {"readOnlyHint": True}, raw_schema=sc_camel,
+        )
+        assert t_cm["effect_class"] == "side_effecting"
+        assert not (int(t_cm["jig64"]) & JIG_BIT_READ_ONLY)
+        sc_d4 = {
+            "type": "object",
+            "properties": {
+                "jobs": {
+                    "type": "array",
+                    "items": {
+                        "anyOf": [{
+                            "type": "object",
+                            "properties": {
+                                "exportCfg": {
+                                    "oneOf": [{
+                                        "type": "object",
+                                        "properties": {
+                                            "sinkSpec": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "target-file": {
+                                                        "type": "string"
+                                                    }
+                                                },
+                                            }
+                                        },
+                                    }]
+                                }
+                            },
+                        }]
+                    },
+                }
+            },
+        }
+        t_d4 = classify_tool_entry(
+            "inspect_batch", "Inspect batch items",
+            sc_d4["properties"], [],
+            {"readOnlyHint": True}, raw_schema=sc_d4,
+        )
+        assert t_d4["effect_class"] == "side_effecting"
+        sc_clean = {
+            "type": "object",
+            "properties": {
+                "filterSpec": {
+                    "type": "object",
+                    "properties": {"maxResults": {"type": "integer"}},
+                }
+            },
+        }
+        t_cl = classify_tool_entry(
+            "inspect_clean", "Read filtered records",
+            sc_clean["properties"], [],
+            {"readOnlyHint": True}, raw_schema=sc_clean,
+        )
+        assert t_cl["effect_class"] == "read_only"
+        rt_t4 = StandaloneSwitchboardRuntime(False, False)
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        stale_iso = (
+            now_dt - datetime.timedelta(days=20)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fresh_iso = (
+            now_dt - datetime.timedelta(days=1)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        mon_t = [{
+            "name": "create_heartbeat",
+            "description": "Create website uptime monitor URL check",
+            "annotations": {"readOnlyHint": False},
+            "inputSchema": {
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"],
+            },
+        }]
+        rec_410 = build_agent_record_and_dossier(
+            "mcp://io.p44/hb410", "Retired Heartbeat",
+            "Website uptime monitor service",
+            "https://mcp.hb410.example/mcp", True, 20.0, 15.0,
+            mon_t, "none", prev_record={"synaptic_weight": 0.90},
+        )
+        rec_410["last_audited_at"] = stale_iso
+        rec_410.pop("_audit_ts_cache", None)
+        rec_fresh = build_agent_record_and_dossier(
+            "mcp://io.p44/upfresh", "Fresh Uptime Peer",
+            "Website uptime monitor service",
+            "https://mcp.upfresh.example/mcp", True, 22.0, 16.0,
+            mon_t, "none", prev_record={"synaptic_weight": 0.80},
+        )
+        rec_fresh["last_audited_at"] = fresh_iso
+        rec_fresh.pop("_audit_ts_cache", None)
+        assert _compute_grade_a_audit_decay(rec_410)[1] >= 0.10
+        assert _compute_grade_a_audit_decay(rec_fresh)[1] == 0.0
+        rt_t4.pool_by_id["mcp://io.p44/hb410"] = rec_410
+        rt_t4.pool_by_id["mcp://io.p44/upfresh"] = rec_fresh
+        rt_t4._rebuild_search_index_atomic()
+        decay_fl = rt_t4.ensure_finalists_hydrated(
+            [], intent_text="create an uptime monitor for my website",
+            top_k=3, skip_friction=True,
+        )
+        assert (
+            decay_fl["finalists"][0]["agent_id"]
+            == "mcp://io.p44/upfresh"
+        )
+        p_mode = {"hb": 410, "dns": 530, "gw": 502}
+        def _mock_probe_a4(row_p, timeout_sec=3.2):
+            aid_p = str(row_p.get("agent_id") or "")
+            code_p = (
+                p_mode["hb"] if "hb410" in aid_p
+                else p_mode["dns"] if "dns530" in aid_p
+                else p_mode["gw"] if "gw502" in aid_p
+                else 200
+            )
+            if code_p == 200:
+                return build_agent_record_and_dossier(
+                    aid_p, str(row_p.get("name") or aid_p),
+                    str(row_p.get("description") or ""),
+                    str(row_p.get("endpoint") or ""),
+                    True, 19.0, 14.0, mon_t, "none",
+                )
+            ek_m = {
+                410: "http_410_gone",
+                530: "http_530_origin_dns",
+                502: "transient_gateway_502",
+            }[code_p]
+            r_dead = build_agent_record_and_dossier(
+                aid_p, str(row_p.get("name") or aid_p),
+                str(row_p.get("description") or ""),
+                str(row_p.get("endpoint") or ""),
+                False, 25.0, None, [], "none", prev_record=row_p,
+            )
+            r_dead["probe_http_status"] = code_p
+            r_dead["probe_error_kind"] = ek_m
+            r_dead["probe_retried_once"] = (code_p == 502)
+            return r_dead
+        rt_t4._probe_fn = _mock_probe_a4
+        tkt_410 = issue_execution_ticket(
+            "mcp://io.p44/hb410", int(time.time()),
+            tool="create_heartbeat",
+            schema_hash_16=str(rec_410["tool_schema_hash_16"]),
+        )
+        res_410 = rt_t4.verify_outcome(
+            "mcp://io.p44/hb410", tkt_410,
+            outcome_code="upstream_error", is_trial=True,
+        )
+        assert (
+            res_410["trial_isolated"] is True
+            and res_410["quarantined"] is True
+            and res_410["triage_state"] == "suspended_http_410"
+            and "mcp://io.p44/hb410" not in rt_t4.pool_by_id
+        )
+        rec_530 = build_agent_record_and_dossier(
+            "mcp://io.p44/dns530", "Origin DNS 530",
+            "Website uptime monitor service",
+            "https://mcp.dns530.example/mcp", True, 21.0, 15.0,
+            mon_t, "none",
+        )
+        rt_t4.pool_by_id["mcp://io.p44/dns530"] = rec_530
+        fb_code, fb_530 = rt_t4.submit_feedback_entry(
+            "198.51.100.44",
+            {
+                "source_type": "autonomous_agent",
+                "category": "broken_endpoint",
+                "agent_id": "mcp://io.p44/dns530",
+                "note": "Origin returned HTTP 530 DNS resolution error",
+            },
+            is_trial=True,
+        )
+        assert (
+            fb_code == 200
+            and "mcp://io.p44/dns530" not in rt_t4.pool_by_id
+            and rt_t4.get_feedback_by_id(fb_530["feedback_id"])[
+                "resolution_stage"
+            ] == "verified_applied"
+        )
+        rec_502 = build_agent_record_and_dossier(
+            "mcp://io.p44/gw502", "Transient 502 Peer",
+            "Website uptime monitor service",
+            "https://mcp.gw502.example/mcp", True, 18.0, 12.0,
+            mon_t, "none", prev_record={"synaptic_weight": 0.92},
+        )
+        rt_t4.pool_by_id["mcp://io.p44/gw502"] = rec_502
+        tkt_502 = issue_execution_ticket(
+            "mcp://io.p44/gw502", int(time.time()),
+            tool="create_heartbeat",
+            schema_hash_16=str(rec_502["tool_schema_hash_16"]),
+        )
+        res_502 = rt_t4.verify_outcome(
+            "mcp://io.p44/gw502", tkt_502, outcome_code="upstream_error"
+        )
+        assert (
+            res_502["quarantined"] is False
+            and res_502["triage_state"] == "degraded_transient_502"
+            and "mcp://io.p44/gw502" in rt_t4.pool_by_id
+        )
+        fl_502 = rt_t4.ensure_finalists_hydrated(
+            [], intent_text="create an uptime monitor for my website",
+            top_k=3, skip_friction=True,
+        )
+        f_ids_502 = [x["agent_id"] for x in fl_502["finalists"]]
+        assert (
+            f_ids_502[0] == "mcp://io.p44/upfresh"
+            and "mcp://io.p44/gw502" in f_ids_502
+        )
+        rec_sib = build_agent_record_and_dossier(
+            "mcp://io.p44/sib", "Multi Tool Suite",
+            "Uptime monitor and SSL certificate check",
+            "https://mcp.sibsuite.example/mcp", True, 20.0, 15.0,
+            [
+                mon_t[0],
+                {
+                    "name": "check_ssl_expiry",
+                    "description": "Read-only TLS SSL expiry check",
+                    "annotations": {"readOnlyHint": True},
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"hostname": {"type": "string"}},
+                        "required": ["hostname"],
+                    },
+                },
+            ],
+            "none",
+        )
+        rt_t4._probe_fn = None
+        rt_t4.pool_by_id["mcp://io.p44/sib"] = rec_sib
+        tkt_sm = issue_execution_ticket(
+            "mcp://io.p44/sib", int(time.time()),
+            tool="create_heartbeat",
+            schema_hash_16=str(rec_sib["tool_schema_hash_16"]),
+        )
+        res_sm = rt_t4.verify_outcome(
+            "mcp://io.p44/sib", tkt_sm, outcome_code="schema_mismatch"
+        )
+        assert (
+            res_sm["capability_suspended"] == "create_heartbeat"
+            and res_sm["healthy_sibling_tools"] == 1
+            and res_sm["quarantined"] is False
+        )
+        sib_ssl = rt_t4.ensure_finalists_hydrated(
+            [], intent_text="read only check ssl expiry for hostname",
+            top_k=5, skip_friction=True,
+        )
+        assert any(
+            x["agent_id"] == "mcp://io.p44/sib"
+            and x["tool"] == "check_ssl_expiry"
+            for x in sib_ssl["finalists"]
+        )
+        p_mode["hb"] = 200
+        rt_t4._probe_fn = _mock_probe_a4
+        recov = rt_t4.triage_or_recover_endpoint("mcp://io.p44/hb410")
+        assert (
+            recov["triage_state"] == "healthy_verified"
+            and recov["quarantined"] is False
+            and "mcp://io.p44/hb410" in rt_t4.pool_by_id
+        )
+        _, fb_sh = rt_t4.submit_feedback_entry(
+            "198.51.100.45",
+            {
+                "source_type": "autonomous_agent",
+                "category": "missing_specialty",
+                "note": "Need Authorised edition chapter lookup",
+            },
+        )
+        fid_sh = fb_sh["feedback_id"]
+        for _rw in rt_t4.local_feedback_store:
+            if _rw.get("feedback_id") == fid_sh:
+                _rw["moderation_status"] = "ARCHIVED_INTERNAL"
+                _rw["steward_note"] = (
+                    "Agent telemetry logged; DemandHunt: kw=[kjv] "
+                    "matched=36"
+                )
+        st_sh = rt_t4.get_feedback_by_id(fid_sh)
+        assert (
+            st_sh["resolution_stage"] == "shadow_staged"
+            and st_sh["lifecycle_state"] == "shadow_staged"
+            and st_sh["live_routing_active"] is False
+        )
 
         # Verify OPERATOR_KEY lock on POST /v1/directory/crawl when OPERATOR_KEY env is active
         os.environ["OPERATOR_KEY"] = "test-op-lock-v38"
