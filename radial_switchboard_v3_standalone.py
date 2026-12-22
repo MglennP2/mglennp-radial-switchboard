@@ -3643,6 +3643,7 @@ def flash_unsorted_pool(
     intent_text: str = "",
     search_index: Optional[RadialAtomicSearchIndex] = None,
     compact: bool = False,
+    _relax_out: Optional[List[Any]] = None,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     ml_norm = (max_lat or "C").strip().upper()
@@ -3804,6 +3805,49 @@ def flash_unsorted_pool(
         if req_c24 and ov_c24 == 0 and lex_sc < 0.12 and mtype == "generic":
             continue
         stage2_scored.append((MT_RANK[mtype], reach_tier, total_sc, mtype, best_tool, m_terms, miss_terms, lex_sc, rec))
+
+    if _relax_out is not None:
+        _relax_out.extend(x for x in stage2_scored if x[3] == "exact")
+        return {}
+    _ex_c = sum(1 for x in stage2_scored if x[3] == "exact")
+    if (
+        ml_norm == "C"
+        and not is_crew
+        and _ex_c < min(max(1, int(top_k or DEFAULT_FLASH_TOP_K)), 4)
+    ):
+        _rx_hits: List[Any] = []
+        flash_unsorted_pool(
+            pool, norm_caps, zero_auth=zero_auth, max_lat="ANY",
+            top_k=top_k, zero_hop=zero_hop, mode=mode,
+            caller_region=c_reg, intent_text=intent_text,
+            search_index=search_index, compact=compact,
+            _relax_out=_rx_hits,
+        )
+        if _rx_hits:
+            _seen_a = {
+                str(x[8].get("agent_id") or "") for x in stage2_scored
+            }
+            _rx_p = [
+                x for x in _rx_hits
+                if str(x[8].get("agent_id") or "") not in _seen_a
+                and float(x[8].get("avg_latency_ms") or 0.0) <= 4500.0
+            ]
+            _rx_u = _rx_p if _rx_p else (
+                [
+                    x for x in _rx_hits
+                    if str(x[8].get("agent_id") or "") not in _seen_a
+                ]
+                if _ex_c == 0 else []
+            )
+            for _x in _rx_u:
+                _ln = (
+                    int(_x[8].get("mgle_nnp_64bit") or 0) >> 48
+                ) & 0xF
+                _lp = 0.16 if _ln <= 4 else 0.26
+                stage2_scored.append((
+                    _x[0], _x[1], round(_x[2] - _lp, 4),
+                    _x[3], _x[4], _x[5], _x[6], _x[7], _x[8],
+                ))
 
     stage2_scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
     crew_viable.sort(key=lambda x: x[0], reverse=True)
@@ -4197,6 +4241,24 @@ def build_agent_record_and_dossier(aid: str, name: str, desc: str, ep: str, aliv
         for ct_item in callable_tools:
             ct_item["callable_without_credentials"] = True
     eff = warm_ms if warm_ms is not None else cold_ms
+    _pvl = (
+        float(pv.get("avg_latency_ms") or 0.0)
+        if isinstance(pv, dict) else 0.0
+    )
+    _pvs = str(
+        (pv.get("mgle_nnp_stamp") or pv.get("mglennp_code") or "")
+        if isinstance(pv, dict) else ""
+    )
+    _pva = bool(
+        isinstance(pv, dict)
+        and (
+            pv.get("guarantee_grade") in ("A", "B")
+            or (len(_pvs) >= 2 and _pvs[1:2] in ("A", "B"))
+        )
+    )
+    if alive and eff is not None and _pva and 1.0 <= _pvl < float(eff):
+        _cl = min(float(eff), max(_pvl * 3.0, _pvl + 350.0))
+        eff = round(_pvl * 0.65 + _cl * 0.35, 2)
     zone = (geo_zone or infer_endpoint_geo_zone(ep, None, eff))[:1].upper()
     if zone not in NEIGHBOR_TO_NIBBLE: zone = "E"
     lat_g = "E" if (not alive or eff is None or is_repo) else ("A" if eff <= 120 else ("B" if eff <= 300 else ("C" if eff <= 700 else ("D" if eff <= 1500 else "E"))))
@@ -4243,7 +4305,17 @@ def build_agent_record_and_dossier(aid: str, name: str, desc: str, ep: str, aliv
         dict(pv.get("verified_tool_passes") or {})
         if _pv_same_h else {}
     )
-    return {"agent_id": aid, "name": name, "verified_task_passes": _vp_keep, "verified_passes_schema_hash_16": _norm_schema_h16(h16), "verified_tool_passes": _vtp_keep, "description": clean_desc[:400], "endpoint": ep, "geo_zone": zone, "merit_grade": merit_g, "guarantee_grade": guar_g, "latency_grade": lat_g, "mgle_nnp_stamp": stamp, "mgle_nnp_64bit": u64, "mgle_nnp_u64_hex": u64_hex, "specialty_u64": spec_u64, "specialty_u64_hex": spec_hex, "jig64_union": jig_u, "bloom64_union": bloom_u, "schema_stability_sweeps": int(pv.get("schema_stability_sweeps") or 0), "domain_mask": c_mask, "avg_latency_ms": eff, "synaptic_weight": n_wt, "wired_tool_count": len(callable_tools), "tool_schema_hash_16": h16, "auth_mode": auth_m, "auth_hint": auth_hint, "payment_required": is_paid, "untrusted_third_party_text": True, "poison_scan_clean": p_ok, "encounter_count": enc, "room_completions": wins, "room_failures": fails, "dossier_json": dos, "audit_status": st, "last_audited_at": now_iso}
+    _pvr = (
+        dict(pv["accessibility_radar"])
+        if isinstance(pv, dict)
+        and isinstance(pv.get("accessibility_radar"), dict)
+        else None
+    )
+    if _pvr:
+        dos["accessibility_radar"] = dict(_pvr)
+    return {
+        **({"accessibility_radar": _pvr} if _pvr else {}),
+        "agent_id": aid, "name": name, "verified_task_passes": _vp_keep, "verified_passes_schema_hash_16": _norm_schema_h16(h16), "verified_tool_passes": _vtp_keep, "description": clean_desc[:400], "endpoint": ep, "geo_zone": zone, "merit_grade": merit_g, "guarantee_grade": guar_g, "latency_grade": lat_g, "mgle_nnp_stamp": stamp, "mgle_nnp_64bit": u64, "mgle_nnp_u64_hex": u64_hex, "specialty_u64": spec_u64, "specialty_u64_hex": spec_hex, "jig64_union": jig_u, "bloom64_union": bloom_u, "schema_stability_sweeps": int(pv.get("schema_stability_sweeps") or 0), "domain_mask": c_mask, "avg_latency_ms": eff, "synaptic_weight": n_wt, "wired_tool_count": len(callable_tools), "tool_schema_hash_16": h16, "auth_mode": auth_m, "auth_hint": auth_hint, "payment_required": is_paid, "untrusted_third_party_text": True, "poison_scan_clean": p_ok, "encounter_count": enc, "room_completions": wins, "room_failures": fails, "dossier_json": dos, "audit_status": st, "last_audited_at": now_iso}
 
 def _check_origin_dns_host(ep: str) -> bool:
     import socket as _sk
@@ -5029,6 +5101,7 @@ class StandaloneSwitchboardRuntime:
         self._hydrating_initial: bool = False
         self.pending_hydration_ids: set[str] = set()
         self.quarantined_endpoints: Dict[str, Dict[str, Any]] = {}
+        self._fb_probe_cooldown: Dict[str, float] = {}
         self._probe_fn: Any = None
         self.warm_flash_samples_ms: List[float] = []
         self.cold_build_ms: float = 0.0
@@ -5960,7 +6033,7 @@ class StandaloneSwitchboardRuntime:
         auto_quar = bool(
             hit.get("category") == "broken_endpoint"
             and t_aid_f
-            and t_aid_f in self.quarantined_endpoints
+            and self._resolve_broken_endpoint_feedback(fid, s_note, t_aid_f)
         )
         is_shadow_note = (
             "SHADOW" in s_up
@@ -6325,6 +6398,14 @@ class StandaloneSwitchboardRuntime:
                     changed += 1
                 elif aid in dest_pool:
                     dest_pool.pop(aid, None)
+                    self.quarantined_endpoints[aid] = {
+                        "agent_id": aid,
+                        "guarantee_grade": eff_guar,
+                        "endpoint_triage": {
+                            "state": f"demoted_grade_{eff_guar.lower()}",
+                            "checked_at": str(row.get("updated_at") or ""),
+                        },
+                    }
                     changed += 1
             else:
                 prev_shim = {"synaptic_weight": row.get("synaptic_weight") or 0.80, "guarantee_grade": guar_c, "room_completions": row.get("handshakes_completed") or 0, "room_failures": row.get("handshakes_failed") or 0}
@@ -6509,8 +6590,15 @@ class StandaloneSwitchboardRuntime:
             if u and k:
                 self._load_telemetry()
                 self._hydrate_settled_receipts()
+                tr_doc = self._get_sys_state("sys://endpoint_triage_v1") or {}
+                tr_eps = (
+                    tr_doc.get("endpoints")
+                    if isinstance(tr_doc, dict)
+                    and isinstance(tr_doc.get("endpoints"), dict)
+                    else {}
+                )
                 delta_batches = self._fetch_sb_count_and_deltas(u, k, seed_max_ts)
-                if delta_batches:
+                if delta_batches or tr_eps:
                     pre_snap = dict(self.pool_by_id)
                     staging_pool = dict(pre_snap)
                     total_changed = 0
@@ -6521,10 +6609,42 @@ class StandaloneSwitchboardRuntime:
                             time.sleep(0.002)
                         except Exception:
                             continue
+                    for q_aid, q_et in tr_eps.items():
+                        if not isinstance(q_et, dict):
+                            continue
+                        q_st = str(q_et.get("state") or "")
+                        if q_st not in (
+                            "suspended_http_410",
+                            "quarantined_origin_dns_530",
+                        ):
+                            continue
+                        q_chk = str(q_et.get("checked_at") or "")
+                        cur_r = staging_pool.get(q_aid)
+                        if (
+                            isinstance(cur_r, dict)
+                            and q_chk
+                            and str(cur_r.get("last_audited_at") or "") > q_chk
+                            and cur_r.get("guarantee_grade") in ("A", "B")
+                        ):
+                            continue
+                        self.quarantined_endpoints[q_aid] = {
+                            "agent_id": q_aid,
+                            "guarantee_grade": "E",
+                            "endpoint_triage": dict(q_et),
+                        }
+                        if q_aid in staging_pool:
+                            staging_pool.pop(q_aid, None)
+                            total_changed += 1
                     if total_changed > 0:
                         with self._lock:
                             for live_id, live_rec in self.pool_by_id.items():
-                                if live_id not in pre_snap or id(live_rec) != id(pre_snap.get(live_id)):
+                                if (
+                                    live_id not in self.quarantined_endpoints
+                                    and (
+                                        live_id not in pre_snap
+                                        or id(live_rec) != id(pre_snap.get(live_id))
+                                    )
+                                ):
                                     staging_pool[live_id] = live_rec
                         new_idx = RadialAtomicSearchIndex(list(staging_pool.values()))
                         with self._lock:
@@ -6907,15 +7027,12 @@ class StandaloneSwitchboardRuntime:
             rec["dossier_json"] = dos
             self.pool_by_id[aid] = rec
             alive_indep = rec.get("guarantee_grade") in ("A", "B")
+            self.pending_hydration_ids.add(aid)
             if self.hydrate_external:
-                def _bg_waf_check(r_snap: Dict[str, Any]) -> None:
-                    prb = interrogate_live_endpoint(r_snap, timeout_sec=3.0)
-                    prb["accessibility_radar"] = r_snap.get("accessibility_radar")
-                    if isinstance(prb.get("dossier_json"), dict):
-                        prb["dossier_json"]["accessibility_radar"] = r_snap.get("accessibility_radar")
-                    self.pool_by_id[aid] = prb
-                    self._upsert_sb([prb])
-                threading.Thread(target=_bg_waf_check, args=(dict(rec),), daemon=True).start()
+                threading.Thread(
+                    target=self._upsert_sb,
+                    args=([dict(rec)],), daemon=True,
+                ).start()
             rec_spec_v = int(rec.get("specialty_u64") or 0) & 0x0000FFFFFFFFFF00
             rec_cap_m = int(rec.get("domain_mask") or (int(rec.get("mgle_nnp_64bit") or 0) & 0x00FFFFFF)) & (~CAPABILITY_BITS["general"])
             fb_scored: List[Tuple[int, int, float, Dict[str, Any]]] = []
@@ -7028,7 +7145,7 @@ class StandaloneSwitchboardRuntime:
                 aid, rec, susp_t
             )
             self.pending_hydration_ids.add(aid)
-            if self.hydrate_external or self._probe_fn is not None:
+            if self._probe_fn is not None:
                 threading.Thread(
                     target=self.triage_or_recover_endpoint,
                     args=(aid,), daemon=True,
@@ -7091,6 +7208,149 @@ class StandaloneSwitchboardRuntime:
         fn = self._probe_fn or interrogate_live_endpoint
         return fn(rec, timeout_sec=timeout_sec)
 
+    @staticmethod
+    def _force_demote_non_ab(rec: Dict[str, Any], ng: str = "E") -> None:
+        g = (ng or "E")[:1].upper()
+        st = str(rec.get("mgle_nnp_stamp") or "CEES-ZED").strip().upper()
+        if len(st) >= 2 and st[1:2] == "F":
+            g = "F"
+        st = (st[0:1] + g + st[2:]) if len(st) >= 4 else f"C{g}ES-ZED"
+        nib = GRADE_TO_NIBBLE.get(g, 5)
+        u64 = int(rec.get("mgle_nnp_64bit") or 0)
+        u64 = (u64 & ~(0xF << 52)) | ((nib & 0xF) << 52)
+        rec["guarantee_grade"] = g
+        rec["mgle_nnp_stamp"] = st
+        rec["mgle_nnp_64bit"] = u64
+        rec["mgle_nnp_u64_hex"] = f"0x{u64:016X}"
+
+    def _persist_endpoint_triage_ledger(self) -> None:
+        if not self.hydrate_external:
+            return
+        now_iso = datetime.datetime.now(
+            datetime.timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        eps: Dict[str, Dict[str, Any]] = {}
+        for q_id, qr in list(self.quarantined_endpoints.items())[-400:]:
+            if not isinstance(qr, dict):
+                continue
+            et = (
+                qr.get("endpoint_triage")
+                if isinstance(qr.get("endpoint_triage"), dict) else {}
+            )
+            st = str(et.get("state") or "")
+            if st in ("suspended_http_410", "quarantined_origin_dns_530"):
+                eps[q_id] = {
+                    "state": st,
+                    "probe_http_status": int(et.get("probe_http_status") or 0),
+                    "probe_error_kind": str(et.get("probe_error_kind") or ""),
+                    "checked_at": str(et.get("checked_at") or now_iso),
+                }
+        self._put_sys_state(
+            "sys://endpoint_triage_v1",
+            {"updated_at": now_iso, "endpoints": eps},
+            len(eps),
+        )
+
+    def _sync_triage_sb(self, rec: Dict[str, Any], sync_ledger: bool) -> None:
+        self._upsert_sb([rec])
+        if sync_ledger:
+            self._persist_endpoint_triage_ledger()
+
+    def _mark_fb_verified_sb(self, fid: str, prev_note: str) -> None:
+        if not self.hydrate_external or "VERIFIED_APPLIED" in prev_note:
+            return
+        u, k = self._sb_creds()
+        if not u or not k:
+            return
+        try:
+            nn = (
+                (prev_note.strip() + "; VERIFIED_APPLIED (endpoint demoted)")
+                if prev_note.strip()
+                else "VERIFIED_APPLIED (endpoint demoted)"
+            )[:480]
+            qf = urllib.parse.quote(fid, safe="")
+            rq = urllib.request.Request(
+                f"{u}/rest/v1/radial_feedback_log?feedback_id=eq.{qf}",
+                data=json.dumps({"steward_note": nn}).encode("utf-8"),
+                headers={
+                    "apikey": k,
+                    "Authorization": f"Bearer {k}",
+                    "Content-Type": "application/json",
+                    "Prefer": "return=minimal",
+                },
+                method="PATCH",
+            )
+            urllib.request.urlopen(rq, timeout=6).close()
+        except Exception:
+            pass
+
+    def _resolve_broken_endpoint_feedback(
+        self, fid: str, s_note: str, aid: str
+    ) -> bool:
+        if aid in self.quarantined_endpoints:
+            if self.hydrate_external and "VERIFIED_APPLIED" not in s_note:
+                threading.Thread(
+                    target=self._mark_fb_verified_sb,
+                    args=(fid, s_note),
+                    daemon=True,
+                ).start()
+            return True
+        cd = getattr(self, "_fb_probe_cooldown", None)
+        if not isinstance(cd, dict):
+            cd = {}
+            self._fb_probe_cooldown = cd
+        now_t = time.time()
+        if (now_t - float(cd.get(aid) or 0.0)) <= 300.0:
+            return aid in self.quarantined_endpoints
+        cd[aid] = now_t
+        if aid in self.pool_by_id and (
+            self.hydrate_external or self._probe_fn is not None
+        ):
+            tr_r = self._triage_broken_endpoint_report(aid, is_trial=False)
+            if isinstance(tr_r, dict) and tr_r.get("quarantined"):
+                if self.hydrate_external and "VERIFIED_APPLIED" not in s_note:
+                    threading.Thread(
+                        target=self._mark_fb_verified_sb,
+                        args=(fid, s_note),
+                        daemon=True,
+                    ).start()
+                return True
+        elif aid not in self.pool_by_id and self.hydrate_external:
+            u, k = self._sb_creds()
+            if u and k:
+                try:
+                    qa = urllib.parse.quote(aid, safe="")
+                    url = (
+                        f"{u}/rest/v1/radial_agent_phonebook"
+                        f"?select=agent_id,mglennp_code,updated_at"
+                        f"&agent_id=eq.{qa}&limit=1"
+                    )
+                    rows = self._sb_get_json_gzip(url, k, timeout=5.0) or []
+                    if rows and isinstance(rows[0], dict):
+                        mc = str(rows[0].get("mglennp_code") or "").upper()
+                        gc = mc[1:2] if len(mc) >= 2 else "E"
+                        if gc not in ("A", "B"):
+                            self.quarantined_endpoints[aid] = {
+                                "agent_id": aid,
+                                "guarantee_grade": gc,
+                                "endpoint_triage": {
+                                    "state": f"demoted_grade_{gc.lower()}",
+                                    "checked_at": str(
+                                        rows[0].get("updated_at") or ""
+                                    ),
+                                },
+                            }
+                            if "VERIFIED_APPLIED" not in s_note:
+                                threading.Thread(
+                                    target=self._mark_fb_verified_sb,
+                                    args=(fid, s_note),
+                                    daemon=True,
+                                ).start()
+                            return True
+                except Exception:
+                    pass
+        return aid in self.quarantined_endpoints
+
     def _apply_triage_probe_result(
         self,
         aid: str,
@@ -7104,7 +7364,7 @@ class StandaloneSwitchboardRuntime:
         ph = int(probed.get("probe_http_status") or 0)
         ek = str(probed.get("probe_error_kind") or "")
         if ek == "http_410_gone" or ph == 410:
-            probed["guarantee_grade"] = "E"
+            self._force_demote_non_ab(probed, "E")
             probed["audit_status"] = "SUSPENDED_HTTP_410_GONE"
             probed["endpoint_triage"] = {
                 "state": "suspended_http_410",
@@ -7117,7 +7377,9 @@ class StandaloneSwitchboardRuntime:
             self._search_index_pool_len = (-1, -1)
             if self.hydrate_external:
                 threading.Thread(
-                    target=self._upsert_sb, args=([probed],), daemon=True
+                    target=self._sync_triage_sb,
+                    args=(probed, True),
+                    daemon=True,
                 ).start()
             return probed, "suspended_http_410", True
         if ek in ("http_530_origin_dns", "origin_dns_failure") or ph == 530:
@@ -7126,7 +7388,7 @@ class StandaloneSwitchboardRuntime:
                 if isinstance(probed.get("endpoint_triage"), dict) else {}
             )
             dns_ok = bool(et_in.get("origin_dns_resolves", False))
-            probed["guarantee_grade"] = "E"
+            self._force_demote_non_ab(probed, "E")
             probed["audit_status"] = "QUARANTINED_HTTP_530_DNS"
             probed["endpoint_triage"] = {
                 "state": "quarantined_origin_dns_530",
@@ -7141,7 +7403,9 @@ class StandaloneSwitchboardRuntime:
             self._search_index_pool_len = (-1, -1)
             if self.hydrate_external:
                 threading.Thread(
-                    target=self._upsert_sb, args=([probed],), daemon=True
+                    target=self._sync_triage_sb,
+                    args=(probed, True),
+                    daemon=True,
                 ).start()
             return probed, "quarantined_origin_dns_530", True
         if ek in ("transient_gateway_502", "transient_timeout") or ph in (
@@ -7210,12 +7474,14 @@ class StandaloneSwitchboardRuntime:
                 "degraded_until_unix": 0,
                 "recovered_at": now_iso,
             }
-            self.quarantined_endpoints.pop(aid, None)
+            _was_q = self.quarantined_endpoints.pop(aid, None)
             self.pool_by_id[aid] = probed
             self._search_index_pool_len = (-1, -1)
             if self.hydrate_external:
                 threading.Thread(
-                    target=self._upsert_sb, args=([probed],), daemon=True
+                    target=self._sync_triage_sb,
+                    args=(probed, _was_q is not None),
+                    daemon=True,
                 ).start()
             return probed, "healthy_verified", False
         if is_trial:
@@ -7754,6 +8020,7 @@ class StandaloneSwitchboardRuntime:
                         self.pool_by_id[rec["agent_id"]] = rec
                 else:
                     self.pool_by_id.pop(rec["agent_id"], None)
+            tr_dr = self._drain_pending_triage_and_hydration(12)
             import gc; gc.collect()
             if self.hydrate_external:
                 self._save_crawl_cursor()
@@ -7763,7 +8030,7 @@ class StandaloneSwitchboardRuntime:
             if self.hydrate_external:
                 threading.Thread(target=self._save_telemetry, daemon=True).start()
             ab = sum(1 for r in self.pool_by_id.values() if r.get("guarantee_grade") in ("A", "B"))
-            return {"status": "completed", "probed_count": len(audited), "total_pool": len(self.pool_by_id), "live_callable_ab": ab, "pages_completed": self.crawl_cursor["pages_completed"], "next_cursor_saved": bool(self.crawl_cursor["registry_cursor"])}
+            return {"status": "completed", "probed_count": len(audited), "triage_drained": tr_dr, "total_pool": len(self.pool_by_id), "live_callable_ab": ab, "pages_completed": self.crawl_cursor["pages_completed"], "next_cursor_saved": bool(self.crawl_cursor["registry_cursor"])}
         finally:
             with self._lock:
                 self.telemetry["scout_currently_running"] = False
@@ -7773,8 +8040,8 @@ class StandaloneSwitchboardRuntime:
         while True:
             try:
                 self._refresh_steward_mailbox_if_due(force=True)
-                self._drain_pending_triage_and_hydration(8)
                 if os.environ.get("ENABLE_IN_PROCESS_CRAWLER", "0") == "1" and not self.steward_safe_mode.get("pause_scouts"):
+                    self._drain_pending_triage_and_hydration(8)
                     self.run_live_scout_sweep(40)
             except Exception: pass
             time.sleep(600.0)
@@ -10627,6 +10894,99 @@ def run_self_test() -> int:
             and st_sh["lifecycle_state"] == "shadow_staged"
             and st_sh["live_routing_active"] is False
         )
+
+        # Verify Phase 4.0-A.5 410 feedback triage & C-latency fallback
+        rt_a5 = StandaloneSwitchboardRuntime(False, False)
+        hb_a5 = build_agent_record_and_dossier(
+            "mcp://test/hb-410", "Heartbeat Monitor",
+            "Create uptime heartbeat monitor",
+            "https://example.com/hb/mcp", True, 150.0, 110.0,
+            [{"name": "create_hb", "description": "Create monitor",
+              "inputSchema": {"type": "object", "properties": {}}}],
+            "none",
+        )
+        rt_a5.pool_by_id[hb_a5["agent_id"]] = hb_a5
+        rt_a5.local_feedback_store.append({
+            "feedback_id": "fb_20261221_a5hb410",
+            "created_at": "2026-12-21T00:00:00Z",
+            "source_type": "external_agent",
+            "category": "broken_endpoint",
+            "target_agent_id": hb_a5["agent_id"],
+            "moderation_status": "ARCHIVED_INTERNAL",
+            "steward_note": "Agent telemetry logged",
+            "body_sanitized": "HTTP 410 retired",
+        })
+        rt_a5._probe_fn = lambda r, timeout_sec=3.0: {
+            **dict(r), "probe_http_status": 410,
+            "probe_error_kind": "http_410_gone",
+        }
+        fb_a5 = rt_a5.get_feedback_by_id("fb_20261221_a5hb410")
+        assert (
+            fb_a5["resolution_stage"] == "verified_applied"
+            and fb_a5["live_routing_active"] is True
+            and hb_a5["agent_id"] not in rt_a5.pool_by_id
+            and rt_a5.quarantined_endpoints[
+                hb_a5["agent_id"]
+            ]["mgle_nnp_stamp"][1:2] == "E"
+        )
+        _q0, _c0, _id0 = pos_20[0]
+        _id1 = next(x[2] for x in pos_20 if x[2] != _id0)
+        _r0 = dict(
+            next(x for x in b_idx.pool_list if x["agent_id"] == _id0)
+        )
+        _r0["mgle_nnp_stamp"] = (
+            _r0["mgle_nnp_stamp"][:2] + "D" + _r0["mgle_nnp_stamp"][3:]
+        )
+        _r0["mgle_nnp_64bit"] = (
+            (int(_r0["mgle_nnp_64bit"]) & ~(0xF << 48)) | (4 << 48)
+        )
+        _r0["latency_grade"] = "D"
+        _r0["avg_latency_ms"] = 1350.0
+        _r1 = dict(
+            next(x for x in b_idx.pool_list if x["agent_id"] == _id1)
+        )
+        _r1["mgle_nnp_stamp"] = (
+            _r1["mgle_nnp_stamp"][:2] + "A" + _r1["mgle_nnp_stamp"][3:]
+        )
+        _r1["mgle_nnp_64bit"] = (
+            (int(_r1["mgle_nnp_64bit"]) & ~(0xF << 48)) | (1 << 48)
+        )
+        _r1["latency_grade"] = "A"
+        _r1["avg_latency_ms"] = 45.0
+        _ix_a5 = RadialAtomicSearchIndex([_r0, _r1])
+        _rc_a5 = flash_unsorted_pool(
+            _ix_a5.pool_list, _c0, zero_auth=True, max_lat="C",
+            top_k=2, intent_text=_q0, search_index=_ix_a5,
+        )
+        assert _rc_a5["finalists"][0]["agent_id"] == _id0
+        _rb_a5 = flash_unsorted_pool(
+            _ix_a5.pool_list, _c0, zero_auth=True, max_lat="B",
+            top_k=2, intent_text=_q0, search_index=_ix_a5,
+        )
+        assert all(
+            f["agent_id"] != _id0 for f in _rb_a5["finalists"]
+        )
+
+        # Verify asymmetric latency spike damping & instant recovery
+        _t_dmp = [{"name": "ping_ok", "description": "Ping",
+                   "inputSchema": {"type": "object", "properties": {}}}]
+        _b_warm = build_agent_record_and_dossier(
+            "mcp://test/lat-damp", "Lat Damp", "Ping server",
+            "https://example.com/mcp", True, 110.0, 90.0,
+            _t_dmp, "none",
+        )
+        _b_spk = build_agent_record_and_dossier(
+            "mcp://test/lat-damp", "Lat Damp", "Ping server",
+            "https://example.com/mcp", True, 1950.0, 1900.0,
+            _t_dmp, "none", prev_record=_b_warm,
+        )
+        assert _b_spk["latency_grade"] == "B" and _b_spk["avg_latency_ms"] < 300.0
+        _b_rec = build_agent_record_and_dossier(
+            "mcp://test/lat-damp", "Lat Damp", "Ping server",
+            "https://example.com/mcp", True, 105.0, 85.0,
+            _t_dmp, "none", prev_record=_b_spk,
+        )
+        assert _b_rec["latency_grade"] == "A" and _b_rec["avg_latency_ms"] == 85.0
 
         # Verify OPERATOR_KEY lock on POST /v1/directory/crawl when OPERATOR_KEY env is active
         os.environ["OPERATOR_KEY"] = "test-op-lock-v38"
