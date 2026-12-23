@@ -1746,6 +1746,19 @@ def infer_capabilities_from_intent(txt: str) -> List[str]:
         wset & {"http", "https", "url", "urls", "website", "websites", "webpage", "scrape", "scraping", "crawl", "crawler", "browser", "html", "dom"}
     ):
         m = [c for c in m if c != "web_fetch"]
+    _real_math_w = {
+        "math", "mathematical", "calculus", "solver", "statistics", "statistical",
+        "symbolic", "arithmetic", "calculate", "calculator", "multiply", "multiplication",
+        "divide", "division", "subtract", "subtraction", "addition", "expression",
+        "formula", "algebra", "equation", "equations", "numeric", "sympy", "wolfram",
+    }
+    if (
+        "math_verify" in m
+        and len(m) >= 2
+        and not (wset & _real_math_w)
+        and not _has_arithmetic_expression_intent(low)
+    ):
+        m = [c for c in m if c != "math_verify"]
     return m if m else ["general"]
 
 def _norm_schema_h16(h: Any) -> str:
@@ -1990,12 +2003,67 @@ def _tool_accepts_math_or_numeric_input(vt: Optional[Dict[str, Any]], t_in: froz
             return True
     return False
 
+RAW_TEXT_DIGEST_PORTS = frozenset({
+    "text", "input", "data", "message", "string", "payload", "content", "value", "body",
+})
+EXPECTED_DIGEST_PORTS = frozenset({
+    "expected", "expected_hash", "expected_sha256", "expected_digest",
+})
+DIGEST_ALG_TOKENS = frozenset({
+    "sha256", "sha512", "sha384", "sha1", "md5", "blake2b", "keccak", "hmac",
+})
+DIGEST_ALL_TOKENS = DIGEST_ALG_TOKENS | frozenset({
+    "hash", "hashing", "digest", "checksum", "fingerprint",
+})
+DIGEST_DISQUALIFY_TOKENS = frozenset({
+    "anchor", "notarize", "merkle", "bitcoin", "bsv", "booking", "ed25519",
+    "workpaper", "mandate", "siren", "kyb", "invoice", "ledger", "contract",
+    "bcrypt", "argon2", "scrypt", "pbkdf2",
+})
+
+def _tool_fits_raw_text_digest(
+    tn_low: str,
+    t_all: frozenset[str],
+    ag_hdr_toks: frozenset[str],
+    vt_m: Optional[Dict[str, Any]],
+    t_in: frozenset[str],
+    req_algs: frozenset[str],
+    allow_expected: bool = False,
+) -> Tuple[bool, bool]:
+    if any(tn_low.startswith(px) for px in ("timestamp_", "anchor_", "notarize_")):
+        return False, False
+    if t_all & DIGEST_DISQUALIFY_TOKENS:
+        return False, False
+    if not (t_all & DIGEST_ALL_TOKENS):
+        return False, False
+    if isinstance(vt_m, dict):
+        inps = vt_m.get("inputs") if isinstance(vt_m.get("inputs"), dict) else {}
+        in_k = {_norm_prop_key_snake(k) for k in inps.keys() if k}
+        req_k = {_norm_prop_key_snake(k) for k in (vt_m.get("required") or []) if k}
+    else:
+        in_k, req_k = set(t_in), set()
+    if not (in_k & RAW_TEXT_DIGEST_PORTS):
+        return False, False
+    allow_req = set(RAW_TEXT_DIGEST_PORTS) | {
+        "algo", "algorithm", "hashes", "encoding", "input_encoding",
+        "format", "output_encoding",
+    }
+    if allow_expected:
+        allow_req |= set(EXPECTED_DIGEST_PORTS)
+    if req_k and not (req_k <= allow_req):
+        return False, False
+    if req_algs and not ((t_all | ag_hdr_toks) & req_algs):
+        return False, False
+    return True, bool(in_k & EXPECTED_DIGEST_PORTS)
+
 def _score_tool_for_crew_role(
     ptools: Sequence[Tuple[str, frozenset[str], frozenset[str], int, str]],
     role_kind: str, req_cap: int, wants_math_ver: bool,
     q_domain_toks: frozenset[str] = frozenset(), q_asks_ddl: bool = False,
     vtools_by_name: Optional[Dict[str, Dict[str, Any]]] = None,
     ag_cap_mask: int = 0, role_cap_mask: int = 0,
+    wants_digest: bool = False, req_algs: frozenset[str] = frozenset(),
+    ag_hdr_toks: frozenset[str] = frozenset(),
 ) -> Tuple[float, str, str]:
     best_sc, best_tn, best_mt = -1.0, "", "generic"
     vt_map = vtools_by_name or {}
@@ -2003,6 +2071,8 @@ def _score_tool_for_crew_role(
         if eff != "read_only":
             continue
         tn_low = tn.lower()
+        _vt_c = vt_map.get(tn) if isinstance(vt_map, dict) else None
+        _has_in = bool(t_in or ((_vt_c.get("inputs") if isinstance(_vt_c, dict) else None) or {}))
         is_ddl = (not q_asks_ddl) and _tool_has_ddl_linter_signature(tn_low, t_all)
         dom_hits = len(t_all & q_domain_toks) if q_domain_toks else 0
         in_dom_hits = len(t_in & q_domain_toks) if q_domain_toks else 0
@@ -2020,9 +2090,18 @@ def _score_tool_for_crew_role(
                     sc, mt = 0.65, "adjacent"
                 else:
                     sc, mt = 0.05, "generic"
+            elif wants_digest:
+                d_ok, has_exp = _tool_fits_raw_text_digest(
+                    tn_low, t_all, ag_hdr_toks, vt_map.get(tn), t_in, req_algs, False
+                )
+                if d_ok:
+                    alg_b = 0.15 if (req_algs and (t_all & req_algs)) else 0.0
+                    sc, mt = 1.55 + alg_b - (0.05 if has_exp else 0.0), "exact"
+                else:
+                    sc, mt = 0.05, "generic"
             elif q_domain_toks:
                 has_exec = bool(t_ops & (OP_BIT_EXECUTE | OP_BIT_RETRIEVE))
-                if dom_hits >= 1 and len(t_in) >= 1 and (has_exec or in_dom_hits >= 1):
+                if dom_hits >= 1 and _has_in and (has_exec or in_dom_hits >= 1):
                     sc = 1.25 + min(0.35, dom_hits * 0.12 + in_dom_hits * 0.08)
                     mt = "exact"
                 elif dom_hits >= 1:
@@ -2031,9 +2110,9 @@ def _score_tool_for_crew_role(
                     sc, mt = 0.10, "generic"
             else:
                 cap_ok = bool(role_cap_mask and (ag_cap_mask & role_cap_mask))
-                if (t_ops & OP_BIT_EXECUTE or cap_ok) and len(t_in) >= 1:
+                if (t_ops & OP_BIT_EXECUTE or cap_ok) and _has_in:
                     sc, mt = 1.10, "exact"
-                elif len(t_in) >= 1:
+                elif _has_in:
                     sc, mt = 0.55, "adjacent"
                 else:
                     sc, mt = 0.10, "generic"
@@ -2049,14 +2128,16 @@ def _score_tool_for_crew_role(
                 is_narrow = (any(w in tn_low for w in "mortgage diyeh gpa arbitration drawdown prop_firm check_quote betting wager sportsbook casino".split()) and not bool({"mortgage","betting"} & set(q_domain_toks))) or ecom
                 if f_hits >= 2 and has_fin_in and not is_narrow:
                     sc, mt = 1.65 + min(0.20, dom_hits * 0.05), "exact"
-                elif f_hits >= 2 and len(t_in) >= 1 and not is_narrow:
+                elif f_hits >= 2 and _has_in and not is_narrow:
                     sc, mt = 1.25 + min(0.15, dom_hits * 0.05), "exact"
                 elif f_hits >= 1 and not is_narrow:
                     sc, mt = 0.65, "adjacent"
+                elif not q_domain_toks and (ag_cap_mask & CAPABILITY_BITS["finance_data"]) and _has_in and not is_narrow:
+                    sc, mt = 0.60, "adjacent"
                 else:
                     sc, mt = 0.05, "generic"
             elif q_domain_toks:
-                if dom_hits >= 1 and len(t_in) >= 1:
+                if dom_hits >= 1 and _has_in:
                     sc, mt = 1.25 + min(0.35, dom_hits * 0.12), "exact"
                 elif dom_hits >= 1:
                     sc, mt = 0.62, "adjacent"
@@ -2064,14 +2145,14 @@ def _score_tool_for_crew_role(
                     sc, mt = 0.08, "generic"
             else:
                 cap_ok = bool(role_cap_mask and (ag_cap_mask & role_cap_mask))
-                if cap_ok and len(t_in) >= 1:
+                if cap_ok and _has_in:
                     sc, mt = 1.05, "exact"
-                elif len(t_in) >= 1:
+                elif _has_in:
                     sc, mt = 0.55, "adjacent"
                 else:
                     sc, mt = 0.12, "generic"
         else:
-            if len(t_in) < 1:
+            if not _has_in:
                 continue
             if is_ddl:
                 sc, mt = 0.05, "generic"
@@ -2090,19 +2171,26 @@ def _score_tool_for_crew_role(
                     sc, mt = 0.60, "adjacent"
                 else:
                     sc, mt = 0.05, "generic"
+            elif wants_digest:
+                d_ok, has_exp = _tool_fits_raw_text_digest(
+                    tn_low, t_all, ag_hdr_toks, vt_map.get(tn), t_in, req_algs, True
+                )
+                if d_ok:
+                    sc = 1.50 + (0.22 if has_exp else 0.0) + (
+                        0.08 if (req_algs and (t_all & req_algs)) else 0.0
+                    )
+                    mt = "exact"
+                else:
+                    sc, mt = 0.05, "generic"
             else:
-                _dt = {"sha256","sha512","sha384","sha1","md5","blake2b","hash","hashing","digest","checksum","hmac"}
-                _wants_dig = bool(q_domain_toks & _dt)
-                ver_w = {"verify","validate","audit","check","proof","reconcile","inspect"} | (set() if _wants_dig else {"calculate","calc"})
+                ver_w = {"verify","validate","audit","check","proof","reconcile","inspect","calculate","calc"}
                 v_hits = len(t_all & ver_w)
-                m_hits_g = 0 if _wants_dig else len(t_all & MATH_EXEC_TOOL_TOKS)
-                has_num = False if _wants_dig else _tool_accepts_math_or_numeric_input(vt_map.get(tn), t_in)
-                _din = bool(t_in & {"text","input","data","message","string","payload","content","value","hash","digest"})
-                _dok = (not _wants_dig) or (bool(t_all & _dt) and _din and not bool(t_all & {"anchor","notarize","bitcoin","bsv","booking"}))
+                m_hits_g = len(t_all & MATH_EXEC_TOOL_TOKS)
+                has_num = _tool_accepts_math_or_numeric_input(vt_map.get(tn), t_in)
                 off_w = ("whois","email","dns","ssl","migration","ddl","mortgage","gpa","diyeh")
-                off_dom = (any(bw in tn_low for bw in off_w) and dom_hits == 0) or (not _dok)
+                off_dom = any(bw in tn_low for bw in off_w) and dom_hits == 0
                 if q_domain_toks:
-                    if not off_dom and (((v_hits >= 1 or (_wants_dig and _dok)) and dom_hits >= 1) or (m_hits_g >= 1 and has_num)):
+                    if not off_dom and ((v_hits >= 1 and dom_hits >= 1) or (m_hits_g >= 1 and has_num)):
                         sc, mt = 1.25 + min(0.25, dom_hits * 0.10) + (0.10 if v_hits >= 1 else 0.0), "exact"
                     elif v_hits >= 1 and not off_dom:
                         sc, mt = 0.58, "adjacent"
@@ -2121,47 +2209,96 @@ def assemble_complementary_crew(
     if not scored:
         return [], {
             "crew_size": 0, "crew_match_type": "none", "role_match_types": {}, "role_tools": {},
+            "roles_required": [], "roles_assigned": [], "vacant_roles": [
+                "1_COMPUTE_EXECUTION", "2_DOMAIN_KNOWLEDGE_COMPLEMENT", "3_INDEPENDENT_VERIFICATION",
+            ],
             "unique_vendor_domains": 0, "single_agent_coverage_pct": 0.0,
             "crew_combined_coverage_pct": 0.0, "handoff_io_compatible": False,
+            "verifier_capability_confirmed": False, "verifier_accepts_inputs": False,
             "provider_independence_verified": False,
         }
-    q_low = (intent_text or "").lower()
-    math_kw = ("math", "mathematical", "arithmetic", "equation", "numeric", "sympy", "calculation", "statistical")
-    wants_math_ver = bool((req_cap & CAPABILITY_BITS["math_verify"]) or any(w in q_low for w in math_kw))
-    ddl_kw = ("migration", "ddl", "alembic", "flyway", "liquibase", "schema lint", "sql lint")
-    q_asks_ddl = any(w in q_low for w in ddl_kw)
+    q_low = _ctx_394(intent_text or "").lower()
+    math_kw = (
+        "math", "mathematical", "arithmetic", "equation", "numeric",
+        "sympy", "calculation", "statistical", "calculus", "algebra",
+    )
     strip_set = {
         "verify", "verification", "math", "mathematical", "arithmetic", "equation",
-        "calculate", "expression", "readonly", "read", "only", "independent", "crew", "triad",
+        "calculate", "expression", "readonly", "read", "only", "independent",
+        "independently", "separately", "complement", "complementary", "crew", "triad",
     }
     if req_cap & (CAPABILITY_BITS["sql"] | CAPABILITY_BITS["database"]):
         strip_set |= {"sql", "query", "database"}
     crew_q_toks = frozenset(t for t in q_domain_toks if t not in strip_set)
+    req_algs = frozenset(crew_q_toks & DIGEST_ALG_TOKENS)
+    wants_digest = bool(
+        not any(w in q_low for w in ("ed25519", "pkcs7", "x509", "digital signature", "booking", "workpaper"))
+        and (
+            bool(req_algs)
+            or (
+                bool(crew_q_toks & DIGEST_ALL_TOKENS)
+                and any(w in q_low for w in ("utf-8", "utf8", "text", "string", "hexadecimal", "digest"))
+            )
+        )
+    )
+    wants_math_ver = bool(
+        any(w in q_low for w in math_kw)
+        or ((req_cap & CAPABILITY_BITS["math_verify"]) and (not intent_text or not wants_digest))
+    )
+    ddl_kw = ("migration", "ddl", "alembic", "flyway", "liquibase", "schema lint", "sql lint")
+    q_asks_ddl = any(w in q_low for w in ddl_kw)
     non_ver_req = req_cap & (~VERIFY_MASK)
-    c1_bits = CAPABILITY_BITS["sql"] | CAPABILITY_BITS["database"] | CAPABILITY_BITS["code_exec"] | CAPABILITY_BITS["data_analytics"]
+    c1_bits = (
+        CAPABILITY_BITS["sql"] | CAPABILITY_BITS["database"]
+        | CAPABILITY_BITS["code_exec"] | CAPABILITY_BITS["data_analytics"]
+    )
     role_c1 = (req_cap & c1_bits) or (non_ver_req or req_cap)
     role_c2 = (non_ver_req & (~role_c1)) or non_ver_req or req_cap
-    enr, vt_by_aid, pt_by_aid = [], {}, {}
+    _sql_db = CAPABILITY_BITS["sql"] | CAPABILITY_BITS["database"]
+    _collapsed_nv = non_ver_req & (~CAPABILITY_BITS["general"])
+    if (_collapsed_nv & _sql_db) == _sql_db:
+        _collapsed_nv &= (~CAPABILITY_BITS["database"])
+    _q_s64, _ = encode_query_spec64(intent_text, []) if intent_text else (0, [])
+    _v_cnt = (_q_s64 & 0x0000FFFFFFFFFF00).bit_count()
+    has_distinct_domain_complement = bool(
+        (not wants_digest) and (_collapsed_nv.bit_count() >= 2 or _v_cnt >= 2)
+    )
+    enr, vt_by_aid, pt_by_aid, hdr_by_aid = [], {}, {}, {}
     for sc, r in scored:
         aid_r = str(r.get("agent_id") or "")
         vd = extract_registrable_vendor(str(r.get("endpoint") or ""))
         cm = int(r.get("domain_mask") or (int(r.get("mgle_nnp_64bit") or 0) & 0x00FFFFFF))
         _, _, _, _, ro_param_ok, ptools, _ = _get_or_build_dir_profile(r)
+        hdr_t = frozenset(_expand_token_set(
+            f"{r.get('agent_id','')} {r.get('name','')} {r.get('description','')}"
+        ))
+        hdr_by_aid[aid_r] = hdr_t
         dos_r = r.get("dossier_json") if isinstance(r.get("dossier_json"), dict) else {}
-        vt_map = {str(vt.get("tool") or ""): vt for vt in (dos_r.get("verified_tools") or []) if isinstance(vt, dict) and vt.get("tool")}
+        vt_map = {
+            str(vt.get("tool") or ""): vt
+            for vt in (dos_r.get("verified_tools") or [])
+            if isinstance(vt, dict) and vt.get("tool")
+        }
         vt_by_aid[aid_r], pt_by_aid[aid_r] = vt_map, {pt[0]: pt for pt in ptools}
         waf_pen = 0.35 if ((r.get("accessibility_radar") or {}).get("accessibility_hint") == "cloud_waf_restricted") else 0.0
-        c1 = _score_tool_for_crew_role(ptools, "compute", req_cap, wants_math_ver, crew_q_toks, q_asks_ddl, vt_map, cm, role_c1)
-        c2 = _score_tool_for_crew_role(ptools, "domain", role_c2, wants_math_ver, crew_q_toks, q_asks_ddl, vt_map, cm, role_c2)
-        c3 = _score_tool_for_crew_role(ptools, "verifier", req_cap, wants_math_ver, crew_q_toks, q_asks_ddl, vt_map, cm, VERIFY_MASK)
+        c1 = _score_tool_for_crew_role(ptools, "compute", req_cap, wants_math_ver, crew_q_toks, q_asks_ddl, vt_map, cm, role_c1, wants_digest, req_algs, hdr_t)
+        c2 = _score_tool_for_crew_role(ptools, "domain", role_c2, wants_math_ver, crew_q_toks, q_asks_ddl, vt_map, cm, role_c2, wants_digest, req_algs, hdr_t)
+        c3 = _score_tool_for_crew_role(ptools, "verifier", req_cap, wants_math_ver, crew_q_toks, q_asks_ddl, vt_map, cm, VERIFY_MASK, wants_digest, req_algs, hdr_t)
         enr.append((sc - waf_pen, vd, cm, ro_param_ok, c1, c2, c3, r))
-    u_ids, u_vends, crew, masks, ver_flags, role_mtypes, role_tools = set(), set(), [], [], [], {}, {}
+    u_ids, u_vends, crew, masks, role_mtypes, role_tools, vacant_roles = set(), set(), [], [], {}, {}, []
     role_defs = (
         ("1_COMPUTE_EXECUTION", 4, role_c1),
         ("2_DOMAIN_KNOWLEDGE_COMPLEMENT", 5, role_c2),
         ("3_INDEPENDENT_VERIFICATION", 6, VERIFY_MASK),
     )
+    req_roles = [
+        rn for rn, _, _ in role_defs
+        if rn != "2_DOMAIN_KNOWLEDGE_COMPLEMENT" or has_distinct_domain_complement
+    ]
     for r_name, tup_idx, r_mask_t in role_defs:
+        if r_name == "2_DOMAIN_KNOWLEDGE_COMPLEMENT" and not has_distinct_domain_complement:
+            vacant_roles.append(r_name)
+            continue
         best, bs = None, -999.0
         has_exact_indep = any(
             x[tup_idx][2] == "exact" and x[1] not in u_vends
@@ -2171,58 +2308,129 @@ def assemble_complementary_crew(
             sc_b, vd, cm, ro_ok, _, _, _, rec = item
             t_sc, t_nm, t_mt = item[tup_idx]
             aid = str(rec.get("agent_id") or "")
-            if aid in u_ids or (r_name == "3_INDEPENDENT_VERIFICATION" and not ro_ok):
+            if aid in u_ids or not t_nm or t_mt not in ("exact", "adjacent"):
                 continue
+            if r_name == "3_INDEPENDENT_VERIFICATION":
+                if not ro_ok or (u_vends and vd in u_vends):
+                    continue
             if has_exact_indep and (t_mt != "exact" or vd in u_vends):
                 continue
             v_adj = 0.45 if vd not in u_vends else -0.85
-            c_adj = 0.20 if (r_mask_t and (cm & r_mask_t)) else -0.15
+            c_adj = 0.20 if (r_mask_t and (cm & r_mask_t)) else (0.0 if wants_digest else -0.15)
             sp_pen = max(0, int(rec.get("wired_tool_count") or 1) - 10) * 0.015
             adj = sc_b * 0.45 + t_sc + v_adj + c_adj - sp_pen
             if adj > bs:
-                bs, best = adj, (rec, r_name, vd, cm, t_nm, t_mt, ro_ok and t_mt in ("exact", "adjacent"))
+                bs, best = adj, (rec, r_name, vd, cm, t_nm, t_mt)
         if best:
-            rc, rn, vd, cm, t_nm, t_mt, vc_ok = best
+            rc, rn, vd, cm, t_nm, t_mt = best
             crew.append((rc, rn, vd))
             u_ids.add(str(rc.get("agent_id") or ""))
             u_vends.add(vd)
             masks.append(cm)
-            ver_flags.append(vc_ok)
             role_mtypes[rn] = t_mt
-            if t_nm:
-                role_tools[rn] = t_nm
-    comb = 0
-    for m in masks:
-        comb |= m
-    _sql_db = CAPABILITY_BITS["sql"] | CAPABILITY_BITS["database"]
-    eff_comb = (comb | _sql_db) if ((req_cap & _sql_db) == _sql_db and (comb & _sql_db) and role_mtypes.get("1_COMPUTE_EXECUTION") == "exact") else comb
-    _m0 = masks[0] if masks else 0
-    eff_m0 = (_m0 | _sql_db) if ((req_cap & _sql_db) == _sql_db and (_m0 & _sql_db) and role_mtypes.get("1_COMPUTE_EXECUTION") == "exact") else _m0
-    den = max(1, req_cap.bit_count()) if req_cap else 1
-    scov = round(min(100.0, ((eff_m0 & req_cap).bit_count() / den) * 100.0), 1) if req_cap else 100.0
-    ccov = round(min(100.0, ((eff_comb & req_cap).bit_count() / den) * 100.0), 1) if req_cap else 100.0
-    ver_ok = bool(ver_flags[-1]) if len(ver_flags) >= 3 else False
-    indep_ok = (len(u_vends) == len(crew) and len(crew) == 3)
-    handoff_ok = bool(len(crew) == 3 and len(role_tools) == 3 and ver_ok)
+            role_tools[rn] = t_nm
+        else:
+            vacant_roles.append(r_name)
+    assigned_map = {rn: (rc, vd) for rc, rn, vd in crew}
+    all_req_filled = all(rn in assigned_map and rn in role_tools for rn in req_roles)
+    indep_ok = bool(all_req_filled and len(u_vends) == len(crew) and len(crew) >= 2)
+    ver_ok = bool(
+        "3_INDEPENDENT_VERIFICATION" in assigned_map
+        and role_mtypes.get("3_INDEPENDENT_VERIFICATION") in ("exact", "adjacent")
+    )
+    handoff_ok = bool(all_req_filled and indep_ok and ver_ok)
     if handoff_ok:
-        r3_aid = str(crew[2][0].get("agent_id") or "")
+        r1_aid = str(assigned_map["1_COMPUTE_EXECUTION"][0].get("agent_id") or "")
+        r1_tn = role_tools.get("1_COMPUTE_EXECUTION", "")
+        r1_pt = (pt_by_aid.get(r1_aid) or {}).get(r1_tn)
+        r1_vt = (vt_by_aid.get(r1_aid) or {}).get(r1_tn)
+        r3_aid = str(assigned_map["3_INDEPENDENT_VERIFICATION"][0].get("agent_id") or "")
         r3_tn = role_tools.get("3_INDEPENDENT_VERIFICATION", "")
         r3_pt = (pt_by_aid.get(r3_aid) or {}).get(r3_tn)
         r3_vt = (vt_by_aid.get(r3_aid) or {}).get(r3_tn)
-        if wants_math_ver and r3_pt is not None and not _tool_accepts_math_or_numeric_input(r3_vt, r3_pt[2]):
+        _r1_in = bool((r1_pt and r1_pt[2]) or ((r1_vt.get("inputs") if isinstance(r1_vt, dict) else None) or {}))
+        _r3_in = bool((r3_pt and r3_pt[2]) or ((r3_vt.get("inputs") if isinstance(r3_vt, dict) else None) or {}))
+        if (
+            r1_pt is None or r3_pt is None
+            or not _r1_in or not _r3_in
+            or r1_pt[4] != "read_only" or r3_pt[4] != "read_only"
+        ):
             handoff_ok = False
-        if crew_q_toks:
+            ver_ok = False
+        elif wants_math_ver and not _tool_accepts_math_or_numeric_input(r3_vt, r3_pt[2]):
+            handoff_ok = False
+            ver_ok = False
+        elif wants_digest:
+            d1_ok, _ = _tool_fits_raw_text_digest(
+                r1_tn.lower(), r1_pt[1], hdr_by_aid.get(r1_aid, frozenset()),
+                r1_vt, r1_pt[2], req_algs, False,
+            )
+            d3_ok, _ = _tool_fits_raw_text_digest(
+                r3_tn.lower(), r3_pt[1], hdr_by_aid.get(r3_aid, frozenset()),
+                r3_vt, r3_pt[2], req_algs, True,
+            )
+            if not (d1_ok and d3_ok):
+                handoff_ok = False
+                ver_ok = False
+        if handoff_ok and crew_q_toks:
             hit_r12 = False
-            for ri in (0, 1):
-                rx_aid = str(crew[ri][0].get("agent_id") or "")
-                rx_tn = role_tools.get(crew[ri][1], "")
+            for rn_c in ("1_COMPUTE_EXECUTION", "2_DOMAIN_KNOWLEDGE_COMPLEMENT"):
+                if rn_c not in assigned_map:
+                    continue
+                rx_aid = str(assigned_map[rn_c][0].get("agent_id") or "")
+                rx_tn = role_tools.get(rn_c, "")
                 rx_pt = (pt_by_aid.get(rx_aid) or {}).get(rx_tn)
-                if rx_pt is not None and (rx_pt[1] & crew_q_toks):
+                if rx_pt is not None and ((rx_pt[1] | hdr_by_aid.get(rx_aid, frozenset())) & crew_q_toks):
                     hit_r12 = True
             if not hit_r12:
                 handoff_ok = False
-        if non_ver_req and ((comb & non_ver_req) == 0) and not crew_q_toks:
-            handoff_ok = False
+    comb = 0
+    for m in masks:
+        comb |= m
+    if handoff_ok and non_ver_req and ((comb & non_ver_req) == 0) and not crew_q_toks:
+        handoff_ok = False
+    eff_comb = (
+        (comb | _sql_db)
+        if ((req_cap & _sql_db) == _sql_db and (comb & _sql_db) and role_mtypes.get("1_COMPUTE_EXECUTION") == "exact")
+        else comb
+    )
+    if wants_digest and role_mtypes.get("1_COMPUTE_EXECUTION") == "exact":
+        eff_comb |= (req_cap & CAPABILITY_BITS["security_audit"])
+    if ver_ok and indep_ok and role_mtypes.get("3_INDEPENDENT_VERIFICATION") == "exact":
+        eff_comb |= (req_cap & VERIFY_MASK)
+    _m0 = masks[0] if masks else 0
+    eff_m0 = (
+        (_m0 | _sql_db)
+        if ((req_cap & _sql_db) == _sql_db and (_m0 & _sql_db) and role_mtypes.get("1_COMPUTE_EXECUTION") == "exact")
+        else _m0
+    )
+    if wants_digest and role_mtypes.get("1_COMPUTE_EXECUTION") == "exact":
+        eff_m0 |= (req_cap & CAPABILITY_BITS["security_audit"])
+    den = max(1, req_cap.bit_count()) if req_cap else 1
+    bit_scov = round(min(100.0, ((eff_m0 & req_cap).bit_count() / den) * 100.0), 1) if req_cap else 100.0
+    bit_ccov = round(min(100.0, ((eff_comb & req_cap).bit_count() / den) * 100.0), 1) if req_cap else 100.0
+    role_pts = 0.0
+    for rn in req_roles:
+        rmt = role_mtypes.get(rn)
+        if rn == "3_INDEPENDENT_VERIFICATION":
+            if rmt == "exact" and indep_ok and ver_ok and handoff_ok:
+                role_pts += 1.0
+            elif rmt in ("exact", "adjacent") and indep_ok and ver_ok:
+                role_pts += 0.5
+        elif rmt == "exact":
+            role_pts += 1.0
+        elif rmt == "adjacent":
+            role_pts += 0.5
+    role_cov = round((role_pts / max(1, len(req_roles))) * 100.0, 1)
+    ccov = round(min(bit_ccov, role_cov), 1)
+    max_single_role_cov = (
+        round(((len(req_roles) - 1) / max(1, len(req_roles))) * 100.0, 1)
+        if ("3_INDEPENDENT_VERIFICATION" in req_roles and len(req_roles) >= 2)
+        else 100.0
+    )
+    scov = round(min(bit_scov, max_single_role_cov if crew else 0.0), 1)
+    if not (handoff_ok and indep_ok and all_req_filled):
+        ccov = min(ccov, 66.7 if len(req_roles) >= 3 else 50.0)
     _auth_ok = True
     for _ak, _asy in (("ecb", {"ecb","frankfurter","eurofxref"}), ("usgs", {"usgs","fdsnws"})):
         if _ak in crew_q_toks or re.search(rf"\b{_ak}\b", q_low):
@@ -2233,10 +2441,13 @@ def assemble_complementary_crew(
                 if _px is not None: _cu |= set(_px[1])
                 _cu |= _expand_token_set(f"{_rc.get('agent_id','')} {_rc.get('name','')} {_rc.get('description','')}")
             if not (_cu & _asy): _auth_ok = False; ccov = min(ccov, 66.7)
-    mvals = list(role_mtypes.values())
-    if len(crew) == 3 and indep_ok and handoff_ok and _auth_ok and all(v == "exact" for v in mvals) and ccov >= 99.9:
+    if (
+        all_req_filled and indep_ok and handoff_ok and _auth_ok
+        and all(role_mtypes.get(rn) == "exact" for rn in req_roles)
+        and ccov >= 99.9
+    ):
         crew_mt = "exact"
-    elif len(crew) >= 1 and any(v in ("exact", "adjacent") for v in mvals):
+    elif len(crew) >= 1 and any(v in ("exact", "adjacent") for v in role_mtypes.values()):
         crew_mt = "partial"
     elif crew:
         crew_mt = "generic"
@@ -2245,7 +2456,10 @@ def assemble_complementary_crew(
     return crew, {
         "crew_size": len(crew), "crew_match_type": crew_mt,
         "role_match_types": role_mtypes, "role_tools": role_tools,
-        "roles_assigned": [x[1] for x in crew], "unique_vendor_domains": len(u_vends),
+        "roles_required": req_roles,
+        "roles_assigned": [x[1] for x in crew],
+        "vacant_roles": vacant_roles,
+        "unique_vendor_domains": len(u_vends),
         "single_agent_coverage_pct": scov, "crew_combined_coverage_pct": ccov,
         "handoff_io_compatible": handoff_ok, "verifier_capability_confirmed": ver_ok,
         "verifier_accepts_inputs": ver_ok, "provider_independence_verified": indep_ok,
@@ -2463,7 +2677,7 @@ CONCEPT_SYNONYM_GROUPS: Tuple[frozenset[str], ...] = (
     frozenset({"uptime", "heartbeat", "healthcheck", "availability", "status_page", "ping"}),
     frozenset({"monitor", "monitors", "monitoring", "watchdog", "observability"}),
     frozenset({"website", "websites", "webpage", "url", "http", "https"}),
-    frozenset({"hash", "hashing", "digest", "checksum", "hex", "hexadecimal"}),
+    frozenset({"hash", "hashing", "digest", "checksum", "hex", "hexadecimal", "fingerprint"}),
     frozenset({"postal_code", "postal", "zipcode", "zip_code", "postcode", "zip"}),
     frozenset({"currency", "currencies", "fx", "forex", "exchange_rate", "exchange_rates"}),
     frozenset({"doi", "crossref", "openalex", "scholarly", "citation", "paper"}),
@@ -2475,7 +2689,7 @@ NON_CONSTRAINT_FILLER_WORDS = frozenset({
     "fetch", "fetching", "get", "getting", "lookup", "find", "search", "list", "perform", "performing",
     "actual", "callable", "complete", "entire", "exact", "public", "domain", "public_domain",
     "king", "james", "king_james", "kjv", "text", "textual", "comparison", "compare", "require", "required",
-    "requiring", "independent", "provider", "providers", "assemble", "three", "two", "one", "zero", "auth",
+    "requiring", "independent", "independently", "separately", "complement", "complementary", "specialist", "specialists", "provider", "providers", "assemble", "three", "two", "one", "zero", "auth",
     "authentication", "instant", "immediately", "without", "registration", "free", "open", "tool", "tools",
     "server", "servers", "mcp", "a2a", "endpoint", "endpoints", "service", "services", "using", "used", "use",
     "raw", "file", "files", "data", "document", "documents", "input", "output", "format", "formats", "generic",
@@ -2494,11 +2708,16 @@ NON_CONSTRAINT_FILLER_WORDS = frozenset({
 TOOL_FRAMING_WORDS = frozenset({
     "convert", "converting", "conversion", "converter", "transform", "translate", "compute", "computing",
     "reproduce", "reproducing", "string", "literal", "value", "details", "detail", "human", "readable",
-    "readonly", "read", "only",
+    "readonly", "read", "only", "independent", "independently", "separately", "complement", "complementary",
 })
 GENERIC_MODIFIER_WORDS = frozenset({
-    "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "twenty", "thirty",
-    "fifty", "hundred", "dozen", "recent", "recently", "latest", "newest", "current", "currently",
+    "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen",
+    "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty", "fifty",
+    "sixty", "seventy", "eighty", "ninety", "hundred", "dozen", "third", "fourth", "fifth", "sixth",
+    "seventh", "eighth", "ninth", "tenth", "eleventh", "twelfth", "thirteenth", "fourteenth", "fifteenth",
+    "sixteenth", "seventeenth", "eighteenth", "nineteenth", "twentieth", "thirtieth", "fortieth",
+    "fiftieth", "sixtieth", "seventieth", "eightieth", "ninetieth", "hundredth",
+    "recent", "recently", "latest", "newest", "current", "currently",
     "today", "yesterday", "past", "last", "prior", "previous", "within", "since", "ago", "day", "days",
     "second", "seconds", "hour", "hours", "minute", "minutes", "week", "weeks", "month", "months", "year", "years",
     "worldwide", "global", "globally", "international", "anywhere", "greater", "less", "than",
@@ -2626,7 +2845,7 @@ def _get_or_build_lex_cache(rec: Dict[str, Any]) -> Tuple[str, set[str], str, se
     return tn_s, set(tn_u), "", set(in_t), "", set(all_t)
 
 def encode_query_spec64(intent_text: str, norm_caps: Sequence[str]) -> Tuple[int, List[str]]:
-    raw_intent = _normalize_inline_math_query(intent_text or "").lower()
+    raw_intent = _ctx_394(intent_text or "").lower()
     core_intent = NEGATED_CLAUSE_PAT.sub(" ", PURPOSE_TAIL_PAT.sub(" ", raw_intent))
     vocab = _expand_token_set(f"{core_intent} {' '.join(norm_caps or ())}")
     q_u64 = 0
@@ -2798,8 +3017,18 @@ def extract_query_requirements(intent_text: str, norm_caps: Sequence[str], zero_
             canon_f = "gerber" if fmt == "rs274x" else ("kicad" if fmt == "kicad_pcb" else ("pdfa" if fmt == "pdf_a" else fmt))
             if canon_f not in req_formats:
                 req_formats.append(canon_f)
+    _is_text_digest_q = bool(
+        not req_formats
+        and (q_toks & DIGEST_ALG_TOKENS)
+        and (q_toks & {"hash", "digest", "checksum", "hex", "hexadecimal", "utf8", "fingerprint"})
+        and (
+            (q_toks & {"compute", "calculate", "generate", "encode", "text", "string", "utf8", "ascii"})
+            or not wants_validate
+        )
+        and not (q_toks & {"digital_signature", "pkcs7", "x509", "ed25519", "certificate", "booking", "invoice", "workpaper"})
+    )
     req_op = 0
-    if wants_validate:
+    if wants_validate and not _is_text_digest_q:
         req_op |= OP_BIT_VALIDATE
     elif q_toks & {"execute", "run", "solve", "simulate", "simulation"} and not (q_toks & {"plan", "generate", "draft"}):
         req_op |= OP_BIT_EXECUTE
@@ -2808,6 +3037,12 @@ def extract_query_requirements(intent_text: str, norm_caps: Sequence[str], zero_
         req_checks.append(("kjv_edition", frozenset({"kjv", "king_james"})))
     if q_toks & NEW_TESTAMENT_BOOKS:
         req_checks.append(("new_testament_scope", NEW_TESTAMENT_BOOKS))
+    if (
+        (q_toks & ({"bible", "biblical", "scripture", "scriptures", "kjv", "king_james"} | NEW_TESTAMENT_BOOKS))
+        and (q_toks & {"chapter", "chapters", "verse", "verses", "passage", "passages"})
+        and not (q_toks & {"question", "advice", "prayer", "chat"})
+    ):
+        req_checks.append(("structured_scripture_passage", frozenset({"reference", "ref", "book", "chapter", "verse", "passage", "osis"})))
     if q_toks & {"clearance", "spacing"}:
         req_checks.append(("clearance_check", frozenset({"clearance", "spacing", "drc"})))
     if q_toks & {"annular", "annular_ring"}:
@@ -2824,15 +3059,8 @@ def extract_query_requirements(intent_text: str, norm_caps: Sequence[str], zero_
         req_checks.append(("official_primary_source", frozenset({"statute", "usc", "cfr", "edgar", "legislation", "congress", "federal_register", "court", "docket", "gov", "official"})))
     if "without" in raw_low and "retention" in raw_low:
         req_checks.append(("zero_external_retention", frozenset({"local", "stateless", "ephemeral", "zero_retention", "privacy"})))
-    if (
-        not wants_validate and not req_formats
-        and (q_toks & {"sha256", "sha512", "sha384", "sha1", "md5", "blake2b"})
-        and (q_toks & {"hash", "digest", "checksum", "hex", "hexadecimal", "utf8"})
-    ):
-        req_checks.append((
-            "text_digest_compute",
-            frozenset({"text", "input", "data", "message", "string", "payload", "content", "value"}),
-        ))
+    if _is_text_digest_q:
+        req_checks.append(("text_digest_compute", RAW_TEXT_DIGEST_PORTS))
     _narrow_calc_q = {"tax", "cashback", "margin", "margins", "mortgage", "bmi", "cron", "pcb",
                       "impedance", "contrast", "shipping", "quote", "holiday", "days_until"}
     if not (q_toks & _narrow_calc_q) and not conv_dir and not req_formats and (
@@ -2880,7 +3108,7 @@ def extract_query_requirements(intent_text: str, norm_caps: Sequence[str], zero_
     for w in _FAST_SPLIT_RE.split(norm_cleaned):
         ws = _norm_stem(w)
         if (
-            len(ws) < 3 or w.isdigit() or ws.isdigit()
+            len(ws) < 3 or w.isdigit() or ws.isdigit() or bool(re.match(r"^\d+(?:st|nd|rd|th)$", w))
             or w in lit_toks or ws in lit_toks
             or w in STOPWORDS_INTENT or ws in STOPWORDS_INTENT
             or w in GENERIC_MECHANIC_WORDS or ws in GENERIC_MECHANIC_WORDS
@@ -2983,6 +3211,11 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
             sc_t += 5
         if wants_scripture_text and (t_in & {"reference", "ref", "book", "chapter", "verse", "passage"}):
             sc_t += 4
+            if "chapter" in q_toks and not (q_toks & {"verse", "verses"}) and ("chapter" in t_in or "reference" in t_in):
+                if "verse" not in {str(k).lower() for k in (_vtc.get("required") or [])}:
+                    sc_t += 4
+        if (q_toks & DIGEST_ALG_TOKENS) and (t_all & DIGEST_ALL_TOKENS) and (t_in & RAW_TEXT_DIGEST_PORTS):
+            sc_t += 6
         if sc_t > best_t_score:
             best_t_score, best_tool, best_t_all, best_t_in, best_t_ops, best_t_eff = sc_t, tn, t_all, t_in, t_ops, eff
     if not best_tool and ptools:
@@ -3050,6 +3283,20 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
             if is_ot_only:
                 missing.append("new_testament_scope")
                 mandatory_veto = True
+        elif chk_lbl == "structured_scripture_passage":
+            _is_qa = best_tool.lower().startswith(("ask_", "chat_")) or (
+                bool(best_t_in) and not bool(best_t_in & chk_syns)
+            )
+            _is_meta_only = bool(best_t_all & {"outline", "background", "commentary", "summary", "notes"}) and not bool(best_t_all & {"chapter", "passage", "verse", "text", "full", "complete"})
+            if _is_qa:
+                if "structured_passage_lookup" not in missing:
+                    missing.append("structured_passage_lookup")
+                mandatory_veto = True
+            elif _is_meta_only:
+                missing.append("scripture_verse_text")
+                mandatory_veto = True
+            else:
+                matched.append("structured_passage")
         elif chk_lbl == "full_text_completeness":
             tool_is_summary_only = bool(best_t_all & {"outline", "background", "commentary", "summary", "notes"}) and not bool(best_t_all & {"full", "complete"})
             wants_passage_ref = bool(q_toks & {"chapter", "verse", "passage"})
@@ -3072,11 +3319,17 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
                 missing.append(chk_lbl)
                 mandatory_veto = True
         elif chk_lbl == "text_digest_compute":
-            _is_ht = bool(best_t_all & {"sha256", "sha512", "sha384", "sha1", "md5", "blake2b", "hash", "hashing", "digest", "checksum"})
-            _has_txt_in = bool(best_t_in & chk_syns)
-            _is_anc = bool(best_t_all & {"anchor", "notarize", "merkle", "bitcoin", "bsv", "booking"})
-            if _is_ht and _has_txt_in and not _is_anc:
+            _hdr_d = frozenset(_expand_token_set(
+                f"{rec.get('agent_id','')} {rec.get('name','')} {rec.get('description','')}"
+            ))
+            _req_algs_d = frozenset(q_toks & DIGEST_ALG_TOKENS)
+            _d_ok, _ = _tool_fits_raw_text_digest(
+                best_tool.lower(), best_t_all, _hdr_d,
+                vt_by_name.get(best_tool), best_t_in, _req_algs_d, True,
+            )
+            if _d_ok:
                 matched.append("text_digest_compute")
+                tool_domain_hits = max(tool_domain_hits, 1)
             else:
                 missing.append("raw_text_hash_computation")
                 mandatory_veto = True
@@ -3166,6 +3419,18 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
             or ((grounded_toks & g_syns) and (len(ptools) <= 1 or tool_domain_hits >= 1))
             or (_conv_ok and bool(g_syns & {"epoch", "date", "iso8601", "timestamp", "utc"}))
             or (bool(g_syns & COUNTRY_DEMONYM_394) and bool(best_t_in & COUNTRY_PORTS_394) and tool_domain_hits >= 1)
+            or (
+                bool(g_syns & {"english"})
+                and tool_domain_hits >= 1
+                and not (all_toks & NON_KJV_LOCKED_CORPUS_TOKS)
+                and (
+                    "kjv_edition" in matched
+                    or (
+                        bool(best_t_in & {"language", "lang", "locale", "version", "versions", "translation"})
+                        and bool(grounded_toks & {"languages", "multilingual", "translations", "versions", "english"})
+                    )
+                )
+            )
         ):
             anchor_hits += 1
             if lbl not in matched and f"{lbl}_input" not in matched:
@@ -3200,6 +3465,10 @@ def evaluate_candidate_match(rec: Dict[str, Any], q_reqs: Dict[str, Any], q_vert
     if mtype == "exact" and conv_dir == "epoch_to_date":
         _vt_ep = vt_by_name.get(best_tool) or {}
         if any(any(nt in str(pv).lower() for nt in ("number", "integer", "int", "float")) for pv in (_vt_ep.get("inputs") or {}).values()):
+            sem_bonus += 0.08
+    if mtype == "exact" and "structured_passage" in matched and "chapter" in q_toks and not (q_toks & {"verse", "verses"}):
+        _vt_ch = vt_by_name.get(best_tool) or {}
+        if "verse" not in {str(k).lower() for k in (_vt_ch.get("required") or [])}:
             sem_bonus += 0.08
     if mtype == "exact" and "arithmetic_eval" in matched:
         _vt_me = vt_by_name.get(best_tool) or {}
@@ -3667,7 +3936,7 @@ def flash_unsorted_pool(
 
     _lit_ex = q_reqs.get("payload_literals") or set()
     _dom_qt, _mod_qt = [], []
-    _norm_qt_src = _normalize_inline_math_query(intent_text or "")
+    _norm_qt_src = _ctx_394(intent_text or "")
     for qw in re.split(r"[^a-z0-9_]+", f"{_norm_qt_src} {' '.join(norm_caps)}".lower()):
         if len(qw) >= 2 and not qw.isdigit() and qw not in STOPWORDS_INTENT and qw != "general" and qw not in _lit_ex:
             if qw in GENERIC_MODIFIER_WORDS or _norm_stem(qw) in GENERIC_MODIFIER_WORDS or qw in TOOL_FRAMING_WORDS:
@@ -3810,10 +4079,9 @@ def flash_unsorted_pool(
         _relax_out.extend(x for x in stage2_scored if x[3] == "exact")
         return {}
     _ex_c = sum(1 for x in stage2_scored if x[3] == "exact")
-    if (
-        ml_norm == "C"
-        and not is_crew
-        and _ex_c < min(max(1, int(top_k or DEFAULT_FLASH_TOP_K)), 4)
+    if ml_norm == "C" and (
+        (not is_crew and _ex_c < min(max(1, int(top_k or DEFAULT_FLASH_TOP_K)), 4))
+        or (is_crew and _ex_c < 2)
     ):
         _rx_hits: List[Any] = []
         flash_unsorted_pool(
@@ -3844,10 +4112,13 @@ def flash_unsorted_pool(
                     int(_x[8].get("mgle_nnp_64bit") or 0) >> 48
                 ) & 0xF
                 _lp = 0.16 if _ln <= 4 else 0.26
+                _adj_s = round(_x[2] - _lp, 4)
                 stage2_scored.append((
-                    _x[0], _x[1], round(_x[2] - _lp, 4),
+                    _x[0], _x[1], _adj_s,
                     _x[3], _x[4], _x[5], _x[6], _x[7], _x[8],
                 ))
+                if is_crew:
+                    crew_viable.append((_adj_s, _x[8]))
 
     stage2_scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
     crew_viable.sort(key=lambda x: x[0], reverse=True)
@@ -10319,6 +10590,52 @@ def run_self_test() -> int:
         for fk3 in kjv_w3["finalists"]:
             if fk3["agent_id"] == "mcp://io.github.alansafahi/soapbox-faith":
                 assert fk3["match_type"] == "adjacent" and "structured_passage_lookup" in fk3["missing_terms"]
+        av_q = "Give me the twentieth chapter of Matthew from the Authorized Version, in English."
+        av_only_idx = RadialAtomicSearchIndex([upholster_trap, thai_bible_trap, soapbox_trap, midvash_multi])
+        av_only = flash_unsorted_pool(av_only_idx.pool_list, [], zero_auth=True, max_lat="C", top_k=4, intent_text=av_q, search_index=av_only_idx)
+        assert av_only["match_type"] == "exact" and av_only["finalists"][0]["agent_id"] == "mcp://com.midvash/bible" and av_only["finalists"][0]["tool"] == "get_chapter"
+        for fk_av in av_only["finalists"]:
+            if fk_av["agent_id"] != "mcp://com.midvash/bible":
+                assert fk_av["match_type"] != "exact", f"False exact on {fk_av['agent_id']} for Authorized Version!"
+        av_w3 = flash_unsorted_pool(w3_idx.pool_list, [], zero_auth=True, max_lat="C", top_k=5, intent_text=av_q, search_index=w3_idx)
+        av_w3_map = {f["agent_id"]: f for f in av_w3["finalists"]}
+        assert av_w3["match_type"] == "exact" and av_w3_map["mcp://com.midvash/bible"]["match_type"] == "exact" and av_w3_map["mcp://com.midvash/bible"]["tool"] == "get_chapter"
+        sha_q = "Compute the SHA-256 hash of the UTF-8 text abc and independently verify its hexadecimal digest."
+        sha_single = flash_unsorted_pool(fx_pool, [], zero_auth=True, max_lat="C", mode="crew", intent_text=sha_q, search_index=fx_idx)
+        assert sha_single["finalists"][0]["agent_id"] == "mcp://io.crypto/hasher"
+        assert "3_INDEPENDENT_VERIFICATION" in sha_single["crew_manifest"]["vacant_roles"]
+        assert sha_single["crew_manifest"]["crew_combined_coverage_pct"] <= 50.0 and sha_single["crew_manifest"]["crew_match_type"] != "exact"
+        sha_ver_spec = _mk_fx(
+            "mcp://com.airaptr/dogg-world-check", "World Check SHA-256 Fingerprint",
+            "Verified world numbers and SHA-256 fingerprint verification",
+            "api.airaptr.example", "fingerprint_text",
+            "Compute SHA-256 fingerprint of text and verify expected digest",
+            {"text": {"type": "string"}, "expected": {"type": "string"}}, ["text"],
+        )
+        sha_trap_ed = _mk_fx(
+            "mcp://com.titancapitalforensics/statutory-gate", "Statutory Workpaper Gate",
+            "Verify Ed25519 workpaper SHA-256 signatures for statutory audits",
+            "titanforensics.example", "verify_titan_ed25519_workpaper_hash",
+            "Verify Ed25519 workpaper signature hash",
+            {"workpaper_sha256": {"type": "string"}, "signature_b64": {"type": "string"}}, ["workpaper_sha256"],
+        )
+        sha_trap_bk = _mk_fx(
+            "mcp://com.bonissystems/booking-request", "Booking Verifier",
+            "Verify booking hash records",
+            "bonissystems.example", "verify_booking",
+            "Verify booking receipt hash",
+            {"hash": {"type": "string"}}, ["hash"],
+        )
+        sha_pool2 = fx_pool + [sha_ver_spec, sha_trap_ed, sha_trap_bk]
+        sha_idx2 = RadialAtomicSearchIndex(sha_pool2)
+        sha_crew_ok = flash_unsorted_pool(sha_pool2, [], zero_auth=True, max_lat="C", mode="crew", intent_text=sha_q, search_index=sha_idx2)
+        sha_cm = sha_crew_ok["crew_manifest"]
+        sha_cids = {f["agent_id"] for f in sha_crew_ok["finalists"]}
+        assert sha_cm["crew_size"] == 2 and sha_cm["vacant_roles"] == ["2_DOMAIN_KNOWLEDGE_COMPLEMENT"]
+        assert sha_cm["handoff_io_compatible"] is True and sha_cm["provider_independence_verified"] is True
+        assert sha_cm["crew_combined_coverage_pct"] == 100.0 and sha_cm["single_agent_coverage_pct"] == 50.0
+        assert "mcp://io.crypto/hasher" in sha_cids and "mcp://com.airaptr/dogg-world-check" in sha_cids
+        assert "mcp://com.titancapitalforensics/statutory-gate" not in sha_cids and "mcp://com.bonissystems/booking-request" not in sha_cids
 
         # Verify Pre-Consumption Validation, Contradiction Rejection, WAF Radar & Refund, and validation-trial isolation
         pre_org_calls = int(rt.telemetry.get("mcp_jsonrpc_calls") or 0)
