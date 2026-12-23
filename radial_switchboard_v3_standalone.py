@@ -1735,6 +1735,23 @@ def _ctx_394(x:str)->str:
  if _FX_394.search(t) and "currency" not in l and "exchange" not in l:a.append("currency exchange")
  if _MD_394.search(t) and "date" not in l:a.append("date")
  return f"{t} {' '.join(a)}".strip() if a else t
+_REAL_MATH_WORDS = frozenset({
+    "math", "mathematical", "calculus", "solver", "statistics", "statistical",
+    "symbolic", "arithmetic", "calculate", "calculator", "multiply", "multiplication",
+    "divide", "division", "subtract", "subtraction", "addition", "expression",
+    "formula", "algebra", "equation", "equations", "numeric", "sympy", "wolfram",
+})
+_REAL_CODE_EXEC_WORDS = frozenset({
+    "python", "typescript", "javascript", "sandbox", "compile", "compiler",
+    "execute_code", "repl", "coding", "ast", "code", "script",
+})
+_CORE_CAP_SINGLE_KWS = frozenset(
+    k.lower()
+    for _kws in CAPABILITY_KEYWORDS.values()
+    for k in _kws
+    if " " not in k
+)
+
 def infer_capabilities_from_intent(txt: str) -> List[str]:
     low = _ctx_394(txt or "").lower()
     wset = set(_tokenize_words(low))
@@ -1746,16 +1763,10 @@ def infer_capabilities_from_intent(txt: str) -> List[str]:
         wset & {"http", "https", "url", "urls", "website", "websites", "webpage", "scrape", "scraping", "crawl", "crawler", "browser", "html", "dom"}
     ):
         m = [c for c in m if c != "web_fetch"]
-    _real_math_w = {
-        "math", "mathematical", "calculus", "solver", "statistics", "statistical",
-        "symbolic", "arithmetic", "calculate", "calculator", "multiply", "multiplication",
-        "divide", "division", "subtract", "subtraction", "addition", "expression",
-        "formula", "algebra", "equation", "equations", "numeric", "sympy", "wolfram",
-    }
     if (
         "math_verify" in m
         and len(m) >= 2
-        and not (wset & _real_math_w)
+        and not (wset & _REAL_MATH_WORDS)
         and not _has_arithmetic_expression_intent(low)
     ):
         m = [c for c in m if c != "math_verify"]
@@ -2020,6 +2031,14 @@ DIGEST_DISQUALIFY_TOKENS = frozenset({
     "workpaper", "mandate", "siren", "kyb", "invoice", "ledger", "contract",
     "bcrypt", "argon2", "scrypt", "pbkdf2",
 })
+DIGEST_COMPAT_CAP_MASK = (
+    CAPABILITY_BITS["security_audit"]
+    | CAPABILITY_BITS["crypto_chain"]
+    | CAPABILITY_BITS["schema_transform"]
+    | CAPABILITY_BITS["code_exec"]
+    | CAPABILITY_BITS["math_verify"]
+    | CAPABILITY_BITS["general"]
+)
 
 def _tool_fits_raw_text_digest(
     tn_low: str,
@@ -2260,8 +2279,10 @@ def assemble_complementary_crew(
         _collapsed_nv &= (~CAPABILITY_BITS["database"])
     _q_s64, _ = encode_query_spec64(intent_text, []) if intent_text else (0, [])
     _v_cnt = (_q_s64 & 0x0000FFFFFFFFFF00).bit_count()
+    _non_dig_nv = (_collapsed_nv & (~DIGEST_COMPAT_CAP_MASK)) if wants_digest else _collapsed_nv
     has_distinct_domain_complement = bool(
-        (not wants_digest) and (_collapsed_nv.bit_count() >= 2 or _v_cnt >= 2)
+        (wants_digest and _non_dig_nv.bit_count() >= 1)
+        or ((not wants_digest) and (_collapsed_nv.bit_count() >= 2 or _v_cnt >= 2))
     )
     enr, vt_by_aid, pt_by_aid, hdr_by_aid = [], {}, {}, {}
     for sc, r in scored:
@@ -2394,8 +2415,9 @@ def assemble_complementary_crew(
         if ((req_cap & _sql_db) == _sql_db and (comb & _sql_db) and role_mtypes.get("1_COMPUTE_EXECUTION") == "exact")
         else comb
     )
+    _dig_mask = DIGEST_COMPAT_CAP_MASK if (wants_digest and not has_distinct_domain_complement) else CAPABILITY_BITS["security_audit"]
     if wants_digest and role_mtypes.get("1_COMPUTE_EXECUTION") == "exact":
-        eff_comb |= (req_cap & CAPABILITY_BITS["security_audit"])
+        eff_comb |= (req_cap & _dig_mask)
     if ver_ok and indep_ok and role_mtypes.get("3_INDEPENDENT_VERIFICATION") == "exact":
         eff_comb |= (req_cap & VERIFY_MASK)
     _m0 = masks[0] if masks else 0
@@ -2405,7 +2427,7 @@ def assemble_complementary_crew(
         else _m0
     )
     if wants_digest and role_mtypes.get("1_COMPUTE_EXECUTION") == "exact":
-        eff_m0 |= (req_cap & CAPABILITY_BITS["security_audit"])
+        eff_m0 |= (req_cap & _dig_mask)
     den = max(1, req_cap.bit_count()) if req_cap else 1
     bit_scov = round(min(100.0, ((eff_m0 & req_cap).bit_count() / den) * 100.0), 1) if req_cap else 100.0
     bit_ccov = round(min(100.0, ((eff_comb & req_cap).bit_count() / den) * 100.0), 1) if req_cap else 100.0
@@ -5921,18 +5943,39 @@ class StandaloneSwitchboardRuntime:
         ov = self.synonym_overlay
         if not ov:
             return base_c
-        blob = f"{intent_text or ''} {' '.join(base_c)}".lower()
+        norm_txt = _ctx_394(intent_text or "").lower()
+        blob = f"{norm_txt} {' '.join(base_c)}".lower()
         toks = set(_tokenize_words(blob))
         for hy in re.findall(r"[a-z0-9][a-z0-9_-]{1,31}", blob):
             toks.add(hy)
+        skip_keys = (
+            _CORE_CAP_SINGLE_KWS
+            | STOPWORDS_INTENT
+            | TOOL_GENERIC_VERB_STOP
+            | TOOL_FRAMING_WORDS
+            | NON_CONSTRAINT_FILLER_WORDS
+            | GENERIC_MODIFIER_WORDS
+        )
+        non_gen_base = [c for c in base_c if c != "general"]
+        has_math_sig = bool(toks & _REAL_MATH_WORDS) or _has_arithmetic_expression_intent(norm_txt)
+        has_code_sig = bool(toks & _REAL_CODE_EXEC_WORDS)
         added: List[str] = []
-        for tk in toks:
-            for mapped_c in ov.get(tk, ()):
-                if mapped_c not in base_c and mapped_c not in added:
-                    added.append(mapped_c)
+        for tk in sorted(toks):
+            if tk in skip_keys:
+                continue
+            mapped_list = ov.get(tk, ())
+            for idx_m, mapped_c in enumerate(mapped_list):
+                if mapped_c in base_c or mapped_c in added:
+                    continue
+                has_primary = bool(non_gen_base or added or idx_m > 0)
+                if mapped_c == "math_verify" and has_primary and not has_math_sig:
+                    continue
+                if mapped_c == "code_exec" and has_primary and not has_code_sig:
+                    continue
+                added.append(mapped_c)
         if not added:
             return base_c
-        merged = [c for c in base_c if c != "general"] + added
+        merged = non_gen_base + added
         return merged[:8]
 
     def is_write_frozen(self) -> bool:
@@ -10002,8 +10045,24 @@ def run_self_test() -> int:
         assert "&bull; Bot crawls" not in p_html
         st_p = json.loads(urllib.request.urlopen(f"{base}/v1/pulse/steward", timeout=5).read().decode())
         assert st_p["observer_safe"] is True and st_p["spec_version"] == SPEC_VERSION
-        rt.synonym_overlay = {"duckdb_parquet": ["sql", "database"]}
+        rt.synonym_overlay = {
+            "duckdb_parquet": ["sql", "database"],
+            "digest": ["security_audit", "code_exec"],
+            "verification": ["math_verify", "security_audit"],
+            "market": ["commerce_sku"],
+        }
         assert "sql" in rt._expand_caps_with_overlay([], "query duckdb_parquet lakehouse")
+        _ov_sha_c = rt._expand_caps_with_overlay(
+            ["security_audit"],
+            "Compute the SHA-256 hash of the UTF-8 text abc and independently verify its hexadecimal digest.",
+        )
+        assert _ov_sha_c == ["security_audit"], f"Overlay leaked extra caps onto SHA-256 query: {_ov_sha_c}"
+        _ov_fin_c = rt._expand_caps_with_overlay(
+            ["sql", "finance_data", "math_verify"],
+            "Execute read-only SQL query, retrieve financial market data, and perform independent mathematical audit verification",
+        )
+        assert "commerce_sku" not in _ov_fin_c and "code_exec" not in _ov_fin_c
+        rt.synonym_overlay = {"duckdb_parquet": ["sql", "database"]}
         rt.record_friction_event("selftest_miss", "test https://secret.example 0x1234567890abcdef123456 duckdb", [], 0, "low")
         assert rt.friction_buffer and "0x1234567890abcdef" not in str(rt.friction_buffer[-1])
         p_after = json.loads(urllib.request.urlopen(f"{base}/v1/pulse", timeout=5).read().decode())
